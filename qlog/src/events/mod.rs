@@ -246,6 +246,9 @@ impl From<EventType> for EventImportance {
             EventType::QpackEventType(QpackEventType::InstructionParsed) =>
                 EventImportance::Base,
 
+            EventType::GenericEventType(GenericEventType::Message) =>
+                EventImportance::Core,
+
             _ => unimplemented!(),
         }
     }
