@@ -2015,6 +2015,13 @@ impl Connection {
         self.qlog.streamer = Some(streamer);
     }
 
+    /// Write a qlog event.
+    #[cfg(feature = "qlog")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "qlog")))]
+    pub fn add_qlog_event(&mut self, event: Event) -> Option<()> {
+        self.qlog.streamer.as_mut()?.add_event(event).ok()
+    }
+
     /// Configures the given session for resumption.
     ///
     /// On the client, this can be used to offer the given serialized session,
