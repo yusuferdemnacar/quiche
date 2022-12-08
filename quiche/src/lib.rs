@@ -8745,6 +8745,8 @@ impl TransportParams {
                 initial_max_streams_uni: Some(self.initial_max_streams_uni),
 
                 preferred_address: None,
+
+                enable_multipath: self.enable_multipath,
             },
         )
     }

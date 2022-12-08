@@ -586,6 +586,8 @@ pub struct TransportParametersSet {
     pub initial_max_streams_uni: Option<u64>,
 
     pub preferred_address: Option<PreferredAddress>,
+
+    pub enable_multipath: Option<u64>,
 }
 
 #[serde_with::skip_serializing_none]
