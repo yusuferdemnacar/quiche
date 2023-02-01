@@ -1666,6 +1666,12 @@ const QLOG_METRICS: EventType =
     EventType::RecoveryEventType(RecoveryEventType::MetricsUpdated);
 
 #[cfg(feature = "qlog")]
+const QLOG_CONN_FC_METRICS: EventType =
+    EventType::RecoveryEventType(RecoveryEventType::ConnectionFlowControlUpdated);
+const QLOG_STREAM_FC_METRICS: EventType =
+    EventType::RecoveryEventType(RecoveryEventType::StreamFlowControlUpdated);
+
+#[cfg(feature = "qlog")]
 struct QlogInfo {
     streamer: Option<qlog::streamer::QlogStreamer>,
     logged_peer_params: bool,
@@ -1918,6 +1924,15 @@ impl Connection {
         }
 
         conn.paths.get_mut(active_path_id)?.recovery.on_init();
+
+        #[cfg(feature="qlog")]
+        qlog_with_type!(QLOG_CONN_FC_METRICS, conn.qlog, q, {
+            if let Some(mut ev) = conn.flow_control.maybe_qlog() {
+                ev.stream_id = None;
+                let ev_data = qlog::events::EventData::ConnectionFlowControlUpdated(ev);
+                q.add_event_data_now(ev_data).ok();
+            }
+        });
 
         Ok(conn)
     }
@@ -3974,6 +3989,15 @@ impl Connection {
 
                     stream.recv.update_max_data(now);
 
+                    #[cfg(feature="qlog")]
+                    qlog_with_type!(QLOG_STREAM_FC_METRICS, self.qlog, q, {
+                        if let Some(mut ev) = stream.recv.maybe_qlog() {
+                            ev.stream_id = Some(stream_id);
+                            let ev_data = qlog::events::EventData::StreamFlowControlUpdated(ev);
+                            q.add_event_data_with_instant(ev_data, now).ok();
+                        }
+                    });
+
                     self.streams.mark_almost_full(stream_id, false);
 
                     ack_eliciting = true;
@@ -3989,6 +4013,7 @@ impl Connection {
                     // potential race condition.
                     self.almost_full = true;
                 }
+
             }
 
             // Create MAX_DATA frame as needed.
@@ -4011,6 +4036,16 @@ impl Connection {
                     ack_eliciting = true;
                     in_flight = true;
                 }
+
+                // Not logged since qlog is not initialized at this point
+                #[cfg(feature="qlog")]
+                qlog_with_type!(QLOG_CONN_FC_METRICS, self.qlog, q, {
+                    if let Some(mut ev) = self.flow_control.maybe_qlog() {
+                        ev.stream_id = None;
+                        let ev_data = qlog::events::EventData::ConnectionFlowControlUpdated(ev);
+                        q.add_event_data_with_instant(ev_data, now).ok();
+                    }
+                });
             }
 
             // Create STOP_SENDING frames as needed.
@@ -7010,13 +7045,24 @@ impl Connection {
     fn get_or_create_stream(
         &mut self, id: u64, local: bool,
     ) -> Result<&mut stream::Stream> {
-        self.streams.get_or_create(
+        let mut stream = self.streams.get_or_create(
             id,
             &self.local_transport_params,
             &self.peer_transport_params,
             local,
             self.is_server,
-        )
+        );
+        #[cfg(feature="qlog")]
+        if let Ok(stream) = stream.as_mut() {
+            qlog_with_type!(QLOG_STREAM_FC_METRICS, self.qlog, q, {
+                if let Some(mut ev) = stream.recv.maybe_qlog() {
+                    ev.stream_id = Some(id);
+                    let ev_data = qlog::events::EventData::StreamFlowControlUpdated(ev);
+                    q.add_event_data_now(ev_data).ok();
+                }
+            });
+        }
+        stream
     }
 
     /// Processes an incoming frame.

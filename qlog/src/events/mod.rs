@@ -219,6 +219,10 @@ impl From<EventType> for EventImportance {
             EventType::RecoveryEventType(
                 RecoveryEventType::MarkedForRetransmit,
             ) => EventImportance::Extra,
+            EventType::RecoveryEventType(RecoveryEventType::ConnectionFlowControlUpdated) =>
+                EventImportance::Core,
+            EventType::RecoveryEventType(RecoveryEventType::StreamFlowControlUpdated) =>
+                EventImportance::Core,
 
             EventType::Http3EventType(Http3EventType::ParametersSet) =>
                 EventImportance::Base,
@@ -394,6 +398,10 @@ impl From<&EventData> for EventType {
                 EventType::RecoveryEventType(
                     RecoveryEventType::MarkedForRetransmit,
                 ),
+            EventData::ConnectionFlowControlUpdated { .. } =>
+                EventType::RecoveryEventType(RecoveryEventType::ConnectionFlowControlUpdated),
+            EventData::StreamFlowControlUpdated { .. } =>
+                EventType::RecoveryEventType(RecoveryEventType::StreamFlowControlUpdated),
 
             EventData::H3ParametersSet { .. } =>
                 EventType::Http3EventType(Http3EventType::ParametersSet),
@@ -553,6 +561,13 @@ pub enum EventData {
 
     #[serde(rename = "recovery:marked_for_retransmit")]
     MarkedForRetransmit(quic::MarkedForRetransmit),
+
+    // Flow Control
+    #[serde(rename = "recovery:connection_flow_control_updated")]
+    ConnectionFlowControlUpdated(quic::FlowControlUpdated),
+
+    #[serde(rename = "recovery:stream_flow_control_updated")]
+    StreamFlowControlUpdated(quic::FlowControlUpdated),
 
     // HTTP/3
     #[serde(rename = "http:parameters_set")]

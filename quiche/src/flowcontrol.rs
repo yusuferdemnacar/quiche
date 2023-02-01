@@ -27,6 +27,8 @@
 use std::time::Duration;
 use std::time::Instant;
 
+use qlog::events::quic::FlowControlUpdated;
+
 // When autotuning the receiver window, decide how much
 // we increase the window.
 const WINDOW_INCREASE_FACTOR: u64 = 2;
@@ -52,6 +54,9 @@ pub struct FlowControl {
 
     /// Last update time of max_data for autotuning the window.
     last_update: Option<Instant>,
+
+    #[cfg(feature = "qlog")]
+    qlog_event: Option<FlowControlUpdated>,
 }
 
 impl FlowControl {
@@ -62,6 +67,13 @@ impl FlowControl {
             window,
 
             max_window,
+
+            qlog_event: Some(FlowControlUpdated {
+                stream_id: None,
+                max_data: Some(max_data),
+                window: Some(window),
+                max_window: Some(max_window),
+            }),
 
             ..Default::default()
         }
@@ -101,6 +113,12 @@ impl FlowControl {
     pub fn update_max_data(&mut self, now: Instant) {
         self.max_data = self.max_data_next();
         self.last_update = Some(now);
+        #[cfg(feature = "qlog")]
+        {
+            let ev = self.qlog_event.get_or_insert(
+                FlowControlUpdated { ..Default::default() });
+            ev.max_data = Some(self.max_data)
+        }
     }
 
     /// Autotune the window size. When there is an another update
@@ -114,6 +132,12 @@ impl FlowControl {
                     self.max_window,
                 );
             }
+            #[cfg(feature = "qlog")]
+            {
+                let ev = self.qlog_event.get_or_insert(
+                    FlowControlUpdated { ..Default::default() });
+                ev.window = Some(self.window)
+            }
         }
     }
 
@@ -123,6 +147,11 @@ impl FlowControl {
         if min_window > self.window {
             self.window = min_window;
         }
+    }
+
+    #[cfg(feature = "qlog")]
+    pub fn maybe_qlog(&mut self) -> Option<FlowControlUpdated> {
+        self.qlog_event.take()
     }
 }
 

@@ -1047,6 +1047,11 @@ impl RecvBuf {
         self.flow_control.autotune_window(now, rtt);
     }
 
+    #[cfg(feature = "qlog")]
+    pub fn maybe_qlog(&mut self) -> Option<qlog::events::quic::FlowControlUpdated> {
+        self.flow_control.maybe_qlog()
+    }
+
     /// Shuts down receiving data.
     pub fn shutdown(&mut self) -> Result<()> {
         if self.drain {

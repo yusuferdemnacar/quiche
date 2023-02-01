@@ -308,6 +308,8 @@ pub enum RecoveryEventType {
     LossTimerUpdated,
     PacketLost,
     MarkedForRetransmit,
+    ConnectionFlowControlUpdated,
+    StreamFlowControlUpdated,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -815,6 +817,15 @@ pub struct PacketLost {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct MarkedForRetransmit {
     pub frames: Vec<QuicFrame>,
+}
+
+#[serde_with::skip_serializing_none]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+pub struct FlowControlUpdated {
+    pub stream_id: Option<u64>,
+    pub max_data: Option<u64>,
+    pub window: Option<u64>,
+    pub max_window: Option<u64>,
 }
 
 #[cfg(test)]
