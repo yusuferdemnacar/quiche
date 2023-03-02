@@ -29,13 +29,71 @@ use std::time::Instant;
 
 use qlog::events::quic::FlowControlUpdated;
 
-// When autotuning the receiver window, decide how much
-// we increase the window.
-const WINDOW_INCREASE_FACTOR: u64 = 2;
+#[derive(Debug,Copy,Clone)]
+pub enum AutotuneStrategy {
+    // Don't change `window`.
+    Disabled,
 
-// When autotuning the receiver window, check if the last
-// update is within RTT * this constant.
-const WINDOW_TRIGGER_FACTOR: u32 = 2;
+    // Increase the window to `reactive_window_increase_factor=2`x if another
+    // update happened within the last `reactive_window_trigger_factor` RTTs
+    // (quiche default).
+    Reactive,
+
+    // Epoch algorithm. Increase window if the current window would be filled
+    // within the next 4 RTTs.
+    Proactive,
+}
+
+impl std::str::FromStr for AutotuneStrategy {
+    type Err = crate::Error;
+    fn from_str(name: &str) -> std::result::Result<Self, Self::Err> {
+        match name.to_lowercase().as_str() {
+            "disabled" => Ok(AutotuneStrategy::Disabled),
+            "reactive" => Ok(AutotuneStrategy::Reactive),
+            "proactive" => Ok(AutotuneStrategy::Proactive),
+            _ => Err(crate::Error::FlowControl),
+        }
+    }
+}
+
+#[derive(Debug,Copy,Clone)]
+pub struct FlowControlConfig {
+    // The initial connection receive window.
+    pub initial_connection_window: u64,
+
+    // The initial stream receive window.
+    pub initial_stream_window: u64,
+
+    // A window update is triggered once the available bytes drop
+    // below `(window_update_threshold/100) * receive_window`.
+    pub window_update_threshold: u64,
+
+    // Autotune strategy.
+    pub autotune_strategy: AutotuneStrategy,
+
+    // When autotuning the receiver window, decide how much we increase
+    // the window.
+    pub autotune_increase_factor: u64,
+
+    // When autotuning the receiver window, check if the last update is within
+    // RTT * this constant.
+    pub reactive_rtt_trigger_factor: u32,
+}
+
+impl Default for FlowControlConfig {
+    fn default() -> Self {
+        Self {
+            // Same as DEFAULT_CONNECTION_WINDOW
+            initial_connection_window: 48 * 1024,
+            // Same as DEFAULT_STREAM_WINDOW
+            initial_stream_window: 32 * 1024,
+            autotune_increase_factor: 2,
+            reactive_rtt_trigger_factor: 2,
+            window_update_threshold: 50,
+            autotune_strategy: AutotuneStrategy::Reactive,
+        }
+    }
+}
 
 #[derive(Default, Debug)]
 pub struct FlowControl {
@@ -55,12 +113,18 @@ pub struct FlowControl {
     /// Last update time of max_data for autotuning the window.
     last_update: Option<Instant>,
 
+    config: FlowControlConfig,
+
     #[cfg(feature = "qlog")]
     qlog_event: Option<FlowControlUpdated>,
+
+    // Proactive autotune algorithm
+    epoch_start: Option<Instant>,
+    epoch_consumed: u64,
 }
 
 impl FlowControl {
-    pub fn new(max_data: u64, window: u64, max_window: u64) -> Self {
+    pub fn new(max_data: u64, window: u64, max_window: u64, config: &FlowControlConfig) -> Self {
         Self {
             max_data,
 
@@ -74,6 +138,8 @@ impl FlowControl {
                 window: Some(window),
                 max_window: Some(max_window),
             }),
+
+            config: *config,
 
             ..Default::default()
         }
@@ -92,6 +158,7 @@ impl FlowControl {
     /// Update consumed bytes.
     pub fn add_consumed(&mut self, consumed: u64) {
         self.consumed += consumed;
+        self.epoch_start.get_or_insert(Instant::now());
     }
 
     /// Returns true if the flow control needs to update max_data.
@@ -100,8 +167,7 @@ impl FlowControl {
     /// of the current window.
     pub fn should_update_max_data(&self) -> bool {
         let available_window = self.max_data - self.consumed;
-
-        available_window < (self.window / 2)
+        available_window < (self.window * self.config.window_update_threshold / 100)
     }
 
     /// Returns the new max_data limit.
@@ -125,20 +191,54 @@ impl FlowControl {
     /// within RTT x 2, bump the window x 1.5, capped by
     /// max_window.
     pub fn autotune_window(&mut self, now: Instant, rtt: Duration) {
-        if let Some(last_update) = self.last_update {
-            if now - last_update < rtt * WINDOW_TRIGGER_FACTOR {
-                self.window = std::cmp::min(
-                    self.window * WINDOW_INCREASE_FACTOR,
-                    self.max_window,
-                );
-            }
+        if let Some(new_window) = match self.config.autotune_strategy {
+            AutotuneStrategy::Disabled => None,
+            AutotuneStrategy::Reactive => self.autotune_window_reactive(now, rtt),
+            AutotuneStrategy::Proactive => self.autotune_window_proactive(now, rtt),
+        } {
+            self.window = std::cmp::min(new_window, self.max_window);
             #[cfg(feature = "qlog")]
             {
                 let ev = self.qlog_event.get_or_insert(
                     FlowControlUpdated { ..Default::default() });
-                ev.window = Some(self.window)
+                ev.window = Some(self.window);
+            }
+            // Proactive autotuning
+            self.epoch_start(now);
+        }
+    }
+
+    fn autotune_window_reactive(&mut self, now: Instant, rtt: Duration) -> Option<u64> {
+        if let Some(last_update) = self.last_update {
+            if now - last_update < rtt * self.config.reactive_rtt_trigger_factor {
+                return Some(self.window * self.config.autotune_increase_factor);
             }
         }
+        None
+    }
+
+    // Proactive autotuning
+    fn autotune_window_proactive(&self, now: Instant, rtt: Duration) -> Option<u64> {
+        if let Some(epoch_start) = self.epoch_start {
+            let epoch_consumed = self.consumed - self.epoch_consumed;
+            if self.consumed > self.window * self.config.window_update_threshold / 100 {
+                let epoch_duration = now - epoch_start;
+                let epoch_rate = epoch_consumed as f32 / epoch_duration.as_secs_f32();
+                let available = self.max_data - self.consumed;
+                if 4.0 * rtt.as_secs_f32() * epoch_rate > available as f32 {
+                    //     debug!("should update window now: rate={}, in4rtt={}, left={}", epoch_rate,
+                    //     4.0 * rtt.as_secs_f32() * epoch_rate, window_left);
+                    return Some(self.window * self.config.autotune_increase_factor);
+                }
+            }
+        }
+        None
+    }
+
+    /// Start a new window autotune epoch.
+    fn epoch_start(&mut self, now: Instant) {
+        self.epoch_start = Some(now);
+        self.epoch_consumed = self.consumed;
     }
 
     /// Make sure the lower bound of the window is same to
@@ -161,14 +261,14 @@ mod tests {
 
     #[test]
     fn max_data() {
-        let fc = FlowControl::new(100, 20, 100);
+        let fc = FlowControl::new(100, 20, 100, &FlowControlConfig::default());
 
         assert_eq!(fc.max_data(), 100);
     }
 
     #[test]
     fn should_update_max_data() {
-        let mut fc = FlowControl::new(100, 20, 100);
+        let mut fc = FlowControl::new(100, 20, 100, &FlowControlConfig::default());
 
         fc.add_consumed(85);
         assert!(!fc.should_update_max_data());
@@ -179,7 +279,7 @@ mod tests {
 
     #[test]
     fn max_data_next() {
-        let mut fc = FlowControl::new(100, 20, 100);
+        let mut fc = FlowControl::new(100, 20, 100, &FlowControlConfig::default());
 
         let consumed = 95;
 
@@ -190,7 +290,7 @@ mod tests {
 
     #[test]
     fn update_max_data() {
-        let mut fc = FlowControl::new(100, 20, 100);
+        let mut fc = FlowControl::new(100, 20, 100, &FlowControlConfig::default());
 
         let consumed = 95;
 
@@ -207,7 +307,7 @@ mod tests {
     #[test]
     fn autotune_window() {
         let w = 20;
-        let mut fc = FlowControl::new(100, w, 100);
+        let mut fc = FlowControl::new(100, w, 100, &FlowControlConfig::default());
 
         let consumed = 95;
 
@@ -236,7 +336,7 @@ mod tests {
     #[test]
     fn ensure_window_lower_bound() {
         let w = 20;
-        let mut fc = FlowControl::new(100, w, 100);
+        let mut fc = FlowControl::new(100, w, 100, &FlowControlConfig::default());
 
         // Window doesn't change.
         fc.ensure_window_lower_bound(w);

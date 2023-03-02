@@ -37,6 +37,7 @@ use crate::Error;
 use crate::Result;
 
 use crate::crypto;
+use crate::flowcontrol::FlowControlConfig;
 use crate::rand;
 use crate::ranges;
 use crate::stream;
@@ -936,6 +937,7 @@ impl PktNumSpaceCrypto {
                 true,
                 true,
                 stream::MAX_STREAM_WINDOW,
+                &FlowControlConfig::default(),
             ),
         }
     }
@@ -947,6 +949,7 @@ impl PktNumSpaceCrypto {
             true,
             true,
             stream::MAX_STREAM_WINDOW,
+            &FlowControlConfig::default(),
         );
     }
 

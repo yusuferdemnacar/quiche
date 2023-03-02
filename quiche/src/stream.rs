@@ -43,6 +43,7 @@ use crate::Error;
 use crate::Result;
 
 use crate::flowcontrol;
+use crate::flowcontrol::FlowControlConfig;
 use crate::ranges;
 
 const DEFAULT_URGENCY: u8 = 127;
@@ -54,7 +55,7 @@ const SEND_BUFFER_SIZE: usize = 5;
 const SEND_BUFFER_SIZE: usize = 4096;
 
 // The default size of the receiver stream flow control window.
-const DEFAULT_STREAM_WINDOW: u64 = 32 * 1024;
+// const DEFAULT_STREAM_WINDOW: u64 = 32 * 1024;
 
 /// The maximum size of the receiver stream flow control window.
 pub const MAX_STREAM_WINDOW: u64 = 16 * 1024 * 1024;
@@ -131,6 +132,9 @@ pub struct StreamMap {
     /// The total number of unidirectional streams opened by the local endpoint.
     local_opened_streams_uni: u64,
 
+    /// The flow control config.
+    flow_control_config: FlowControlConfig,
+
     /// Queue of stream IDs corresponding to streams that have buffered data
     /// ready to be sent to the peer. This also implies that the stream has
     /// enough flow control credits to send at least some of that data.
@@ -182,7 +186,7 @@ pub struct StreamMap {
 
 impl StreamMap {
     pub fn new(
-        max_streams_bidi: u64, max_streams_uni: u64, max_stream_window: u64,
+        max_streams_bidi: u64, max_streams_uni: u64, max_stream_window: u64, flow_control_config: &FlowControlConfig,
     ) -> StreamMap {
         StreamMap {
             local_max_streams_bidi: max_streams_bidi,
@@ -192,6 +196,8 @@ impl StreamMap {
             local_max_streams_uni_next: max_streams_uni,
 
             max_stream_window,
+
+            flow_control_config: *flow_control_config,
 
             ..StreamMap::default()
         }
@@ -321,6 +327,7 @@ impl StreamMap {
                     is_bidi(id),
                     local,
                     self.max_stream_window,
+                    &self.flow_control_config,
                 );
 
                 let is_writable = s.is_writable();
@@ -668,10 +675,10 @@ impl Stream {
     /// Creates a new stream with the given flow control limits.
     pub fn new(
         max_rx_data: u64, max_tx_data: u64, bidi: bool, local: bool,
-        max_window: u64,
+        max_window: u64, flow_control_config: &FlowControlConfig,
     ) -> Stream {
         Stream {
-            recv: RecvBuf::new(max_rx_data, max_window),
+            recv: RecvBuf::new(max_rx_data, max_window, flow_control_config),
             send: SendBuf::new(max_tx_data),
             send_lowat: 1,
             bidi,
@@ -808,12 +815,14 @@ pub struct RecvBuf {
 
 impl RecvBuf {
     /// Creates a new receive buffer.
-    fn new(max_data: u64, max_window: u64) -> RecvBuf {
+    fn new(max_data: u64, max_window: u64, flow_control_config: &FlowControlConfig) -> RecvBuf {
         RecvBuf {
             flow_control: flowcontrol::FlowControl::new(
                 max_data,
-                cmp::min(max_data, DEFAULT_STREAM_WINDOW),
+                // cmp::min(max_data, DEFAULT_STREAM_WINDOW),
+                flow_control_config.initial_stream_window,
                 max_window,
+                flow_control_config,
             ),
             ..RecvBuf::default()
         }
@@ -1673,9 +1682,12 @@ impl PartialEq for RangeBuf {
 mod tests {
     use super::*;
 
+    const DEFAULT_STREAM_WINDOW: u64 = 32 * 1024;
+    // FlowControlConfig::default().initial_stream_window
+
     #[test]
     fn empty_read() {
-        let mut recv = RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW);
+        let mut recv = RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert_eq!(recv.len, 0);
 
         let mut buf = [0; 32];
@@ -1685,7 +1697,7 @@ mod tests {
 
     #[test]
     fn empty_stream_frame() {
-        let mut recv = RecvBuf::new(15, DEFAULT_STREAM_WINDOW);
+        let mut recv = RecvBuf::new(15, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert_eq!(recv.len, 0);
 
         let buf = RangeBuf::from(b"hello", 0, false);
@@ -1741,7 +1753,7 @@ mod tests {
 
     #[test]
     fn ordered_read() {
-        let mut recv = RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW);
+        let mut recv = RecvBuf::new(std::u64::MAX, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert_eq!(recv.len, 0);
 
         let mut buf = [0; 32];
@@ -1778,7 +1790,7 @@ mod tests {
 
     #[test]
     fn split_read() {
-        let mut recv = RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW);
+        let mut recv = RecvBuf::new(std::u64::MAX, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert_eq!(recv.len, 0);
 
         let mut buf = [0; 32];
@@ -1818,7 +1830,7 @@ mod tests {
 
     #[test]
     fn incomplete_read() {
-        let mut recv = RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW);
+        let mut recv = RecvBuf::new(std::u64::MAX, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert_eq!(recv.len, 0);
 
         let mut buf = [0; 32];
@@ -1846,7 +1858,7 @@ mod tests {
 
     #[test]
     fn zero_len_read() {
-        let mut recv = RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW);
+        let mut recv = RecvBuf::new(std::u64::MAX, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert_eq!(recv.len, 0);
 
         let mut buf = [0; 32];
@@ -1874,7 +1886,7 @@ mod tests {
 
     #[test]
     fn past_read() {
-        let mut recv = RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW);
+        let mut recv = RecvBuf::new(std::u64::MAX, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert_eq!(recv.len, 0);
 
         let mut buf = [0; 32];
@@ -1913,7 +1925,7 @@ mod tests {
 
     #[test]
     fn fully_overlapping_read() {
-        let mut recv = RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW);
+        let mut recv = RecvBuf::new(std::u64::MAX, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert_eq!(recv.len, 0);
 
         let mut buf = [0; 32];
@@ -1944,7 +1956,7 @@ mod tests {
 
     #[test]
     fn fully_overlapping_read2() {
-        let mut recv = RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW);
+        let mut recv = RecvBuf::new(std::u64::MAX, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert_eq!(recv.len, 0);
 
         let mut buf = [0; 32];
@@ -1975,7 +1987,7 @@ mod tests {
 
     #[test]
     fn fully_overlapping_read3() {
-        let mut recv = RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW);
+        let mut recv = RecvBuf::new(std::u64::MAX, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert_eq!(recv.len, 0);
 
         let mut buf = [0; 32];
@@ -2006,7 +2018,7 @@ mod tests {
 
     #[test]
     fn fully_overlapping_read_multi() {
-        let mut recv = RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW);
+        let mut recv = RecvBuf::new(std::u64::MAX, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert_eq!(recv.len, 0);
 
         let mut buf = [0; 32];
@@ -2043,7 +2055,7 @@ mod tests {
 
     #[test]
     fn overlapping_start_read() {
-        let mut recv = RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW);
+        let mut recv = RecvBuf::new(std::u64::MAX, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert_eq!(recv.len, 0);
 
         let mut buf = [0; 32];
@@ -2073,7 +2085,7 @@ mod tests {
 
     #[test]
     fn overlapping_end_read() {
-        let mut recv = RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW);
+        let mut recv = RecvBuf::new(std::u64::MAX, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert_eq!(recv.len, 0);
 
         let mut buf = [0; 32];
@@ -2103,7 +2115,7 @@ mod tests {
 
     #[test]
     fn overlapping_end_twice_read() {
-        let mut recv = RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW);
+        let mut recv = RecvBuf::new(std::u64::MAX, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert_eq!(recv.len, 0);
 
         let mut buf = [0; 32];
@@ -2145,7 +2157,7 @@ mod tests {
 
     #[test]
     fn overlapping_end_twice_and_contained_read() {
-        let mut recv = RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW);
+        let mut recv = RecvBuf::new(std::u64::MAX, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert_eq!(recv.len, 0);
 
         let mut buf = [0; 32];
@@ -2187,7 +2199,7 @@ mod tests {
 
     #[test]
     fn partially_multi_overlapping_reordered_read() {
-        let mut recv = RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW);
+        let mut recv = RecvBuf::new(std::u64::MAX, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert_eq!(recv.len, 0);
 
         let mut buf = [0; 32];
@@ -2224,7 +2236,7 @@ mod tests {
 
     #[test]
     fn partially_multi_overlapping_reordered_read2() {
-        let mut recv = RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW);
+        let mut recv = RecvBuf::new(std::u64::MAX, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert_eq!(recv.len, 0);
 
         let mut buf = [0; 32];
@@ -2514,7 +2526,7 @@ mod tests {
 
     #[test]
     fn recv_flow_control() {
-        let mut stream = Stream::new(15, 0, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(15, 0, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert!(!stream.recv.almost_full());
 
         let mut buf = [0; 32];
@@ -2545,7 +2557,7 @@ mod tests {
 
     #[test]
     fn recv_past_fin() {
-        let mut stream = Stream::new(15, 0, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(15, 0, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert!(!stream.recv.almost_full());
 
         let first = RangeBuf::from(b"hello", 0, true);
@@ -2557,7 +2569,7 @@ mod tests {
 
     #[test]
     fn recv_fin_dup() {
-        let mut stream = Stream::new(15, 0, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(15, 0, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert!(!stream.recv.almost_full());
 
         let first = RangeBuf::from(b"hello", 0, true);
@@ -2575,7 +2587,7 @@ mod tests {
 
     #[test]
     fn recv_fin_change() {
-        let mut stream = Stream::new(15, 0, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(15, 0, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert!(!stream.recv.almost_full());
 
         let first = RangeBuf::from(b"hello", 0, true);
@@ -2587,7 +2599,7 @@ mod tests {
 
     #[test]
     fn recv_fin_lower_than_received() {
-        let mut stream = Stream::new(15, 0, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(15, 0, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert!(!stream.recv.almost_full());
 
         let first = RangeBuf::from(b"hello", 0, true);
@@ -2599,7 +2611,7 @@ mod tests {
 
     #[test]
     fn recv_fin_flow_control() {
-        let mut stream = Stream::new(15, 0, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(15, 0, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert!(!stream.recv.almost_full());
 
         let mut buf = [0; 32];
@@ -2619,7 +2631,7 @@ mod tests {
 
     #[test]
     fn recv_fin_reset_mismatch() {
-        let mut stream = Stream::new(15, 0, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(15, 0, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert!(!stream.recv.almost_full());
 
         let first = RangeBuf::from(b"hello", 0, true);
@@ -2630,7 +2642,7 @@ mod tests {
 
     #[test]
     fn recv_reset_dup() {
-        let mut stream = Stream::new(15, 0, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(15, 0, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert!(!stream.recv.almost_full());
 
         let first = RangeBuf::from(b"hello", 0, false);
@@ -2642,7 +2654,7 @@ mod tests {
 
     #[test]
     fn recv_reset_change() {
-        let mut stream = Stream::new(15, 0, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(15, 0, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert!(!stream.recv.almost_full());
 
         let first = RangeBuf::from(b"hello", 0, false);
@@ -2654,7 +2666,7 @@ mod tests {
 
     #[test]
     fn recv_reset_lower_than_received() {
-        let mut stream = Stream::new(15, 0, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(15, 0, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
         assert!(!stream.recv.almost_full());
 
         let first = RangeBuf::from(b"hello", 0, false);
@@ -2667,7 +2679,7 @@ mod tests {
     fn send_flow_control() {
         let mut buf = [0; 25];
 
-        let mut stream = Stream::new(0, 15, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(0, 15, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
 
         let first = b"hello";
         let second = b"world";
@@ -2710,7 +2722,7 @@ mod tests {
 
     #[test]
     fn send_past_fin() {
-        let mut stream = Stream::new(0, 15, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(0, 15, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
 
         let first = b"hello";
         let second = b"world";
@@ -2726,7 +2738,7 @@ mod tests {
 
     #[test]
     fn send_fin_dup() {
-        let mut stream = Stream::new(0, 15, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(0, 15, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
 
         assert_eq!(stream.send.write(b"hello", true), Ok(5));
         assert!(stream.send.is_fin());
@@ -2737,7 +2749,7 @@ mod tests {
 
     #[test]
     fn send_undo_fin() {
-        let mut stream = Stream::new(0, 15, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(0, 15, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
 
         assert_eq!(stream.send.write(b"hello", true), Ok(5));
         assert!(stream.send.is_fin());
@@ -2752,7 +2764,7 @@ mod tests {
     fn send_fin_max_data_match() {
         let mut buf = [0; 15];
 
-        let mut stream = Stream::new(0, 15, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(0, 15, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
 
         let slice = b"hellohellohello";
 
@@ -2768,7 +2780,7 @@ mod tests {
     fn send_fin_zero_length() {
         let mut buf = [0; 5];
 
-        let mut stream = Stream::new(0, 15, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(0, 15, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
 
         assert_eq!(stream.send.write(b"hello", false), Ok(5));
         assert_eq!(stream.send.write(b"", true), Ok(0));
@@ -2784,7 +2796,7 @@ mod tests {
     fn send_ack() {
         let mut buf = [0; 5];
 
-        let mut stream = Stream::new(0, 15, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(0, 15, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
 
         assert_eq!(stream.send.write(b"hello", false), Ok(5));
         assert_eq!(stream.send.write(b"world", false), Ok(5));
@@ -2814,7 +2826,7 @@ mod tests {
     fn send_ack_reordering() {
         let mut buf = [0; 5];
 
-        let mut stream = Stream::new(0, 15, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(0, 15, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
 
         assert_eq!(stream.send.write(b"hello", false), Ok(5));
         assert_eq!(stream.send.write(b"world", false), Ok(5));
@@ -2851,7 +2863,7 @@ mod tests {
 
     #[test]
     fn recv_data_below_off() {
-        let mut stream = Stream::new(15, 0, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(15, 0, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
 
         let first = RangeBuf::from(b"hello", 0, false);
 
@@ -2873,7 +2885,7 @@ mod tests {
 
     #[test]
     fn stream_complete() {
-        let mut stream = Stream::new(30, 30, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(30, 30, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
 
         assert_eq!(stream.send.write(b"hello", false), Ok(5));
         assert_eq!(stream.send.write(b"world", false), Ok(5));
@@ -2916,7 +2928,7 @@ mod tests {
     fn send_fin_zero_length_output() {
         let mut buf = [0; 5];
 
-        let mut stream = Stream::new(0, 15, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(0, 15, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
 
         assert_eq!(stream.send.write(b"hello", false), Ok(5));
         assert_eq!(stream.send.off_front(), 0);
@@ -2941,7 +2953,7 @@ mod tests {
     fn send_emit() {
         let mut buf = [0; 5];
 
-        let mut stream = Stream::new(0, 20, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(0, 20, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
 
         assert_eq!(stream.send.write(b"hello", false), Ok(5));
         assert_eq!(stream.send.write(b"world", false), Ok(5));
@@ -2993,7 +3005,7 @@ mod tests {
     fn send_emit_ack() {
         let mut buf = [0; 5];
 
-        let mut stream = Stream::new(0, 20, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(0, 20, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
 
         assert_eq!(stream.send.write(b"hello", false), Ok(5));
         assert_eq!(stream.send.write(b"world", false), Ok(5));
@@ -3060,7 +3072,7 @@ mod tests {
     fn send_emit_retransmit() {
         let mut buf = [0; 5];
 
-        let mut stream = Stream::new(0, 20, true, true, DEFAULT_STREAM_WINDOW);
+        let mut stream = Stream::new(0, 20, true, true, DEFAULT_STREAM_WINDOW, &FlowControlConfig::default());
 
         assert_eq!(stream.send.write(b"hello", false), Ok(5));
         assert_eq!(stream.send.write(b"world", false), Ok(5));
@@ -3290,7 +3302,7 @@ mod tests {
         let local_tp = crate::TransportParams::default();
         let peer_tp = crate::TransportParams::default();
 
-        let mut streams = StreamMap::new(5, 5, 5);
+        let mut streams = StreamMap::new(5, 5, 5, &FlowControlConfig::default());
 
         let stream_id = 500;
         assert!(!is_local(stream_id, true), "stream id is peer initiated");
@@ -3311,7 +3323,7 @@ mod tests {
         let local_tp = crate::TransportParams::default();
         let peer_tp = crate::TransportParams::default();
 
-        let mut streams = StreamMap::new(5, 5, 5);
+        let mut streams = StreamMap::new(5, 5, 5, &FlowControlConfig::default());
 
         for stream_id in [8, 12, 4] {
             assert!(is_local(stream_id, false), "stream id is client initiated");
@@ -3328,7 +3340,7 @@ mod tests {
         let local_tp = crate::TransportParams::default();
         let peer_tp = crate::TransportParams::default();
 
-        let mut streams = StreamMap::new(3, 3, 3);
+        let mut streams = StreamMap::new(3, 3, 3, &FlowControlConfig::default());
 
         // Highest permitted
         let stream_id = 8;

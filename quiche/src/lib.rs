@@ -382,6 +382,8 @@
 #[macro_use]
 extern crate log;
 
+use flowcontrol::AutotuneStrategy;
+use flowcontrol::FlowControlConfig;
 #[cfg(feature = "qlog")]
 use qlog::events::connectivity::TransportOwner;
 #[cfg(feature = "qlog")]
@@ -467,7 +469,7 @@ const MAX_UNDECRYPTABLE_PACKETS: usize = 10;
 const RESERVED_VERSION_MASK: u32 = 0xfafafafa;
 
 // The default size of the receiver connection flow control window.
-const DEFAULT_CONNECTION_WINDOW: u64 = 48 * 1024;
+// const DEFAULT_CONNECTION_WINDOW: u64 = 48 * 1024;
 
 // The maximum size of the receiver connection flow control window.
 const MAX_CONNECTION_WINDOW: u64 = 24 * 1024 * 1024;
@@ -726,6 +728,9 @@ pub struct Config {
     max_stream_window: u64,
 
     disable_dcid_reuse: bool,
+
+    /// The flow control configuration.
+    pub flow_control_config: flowcontrol::FlowControlConfig,
 }
 
 // See https://quicwg.org/base-drafts/rfc9000.html#section-15
@@ -785,6 +790,8 @@ impl Config {
             max_stream_window: stream::MAX_STREAM_WINDOW,
 
             disable_dcid_reuse: false,
+
+            flow_control_config: FlowControlConfig::default(),
         })
     }
 
@@ -1228,6 +1235,17 @@ impl Config {
     /// The default value is `false`.
     pub fn set_disable_dcid_reuse(&mut self, v: bool) {
         self.disable_dcid_reuse = v;
+    }
+
+    /// Set the flow control autotune strategy.
+    pub fn set_fc_autotune_strategy(&mut self, s: &str) -> Result<()> {
+        match AutotuneStrategy::from_str(s) {
+            Ok(s) => {
+                self.flow_control_config.autotune_strategy = s;
+                Ok(())
+            }
+            Err(e) => Err(e)
+        }
     }
 }
 
@@ -1772,8 +1790,10 @@ impl Connection {
             rx_data: 0,
             flow_control: flowcontrol::FlowControl::new(
                 max_rx_data,
-                cmp::min(max_rx_data / 2 * 3, DEFAULT_CONNECTION_WINDOW),
+                // cmp::min(max_rx_data / 2 * 3, DEFAULT_CONNECTION_WINDOW),
+                config.flow_control_config.initial_connection_window,
                 config.max_connection_window,
+                &config.flow_control_config,
             ),
             almost_full: false,
 
@@ -1791,6 +1811,7 @@ impl Connection {
                 config.local_transport_params.initial_max_streams_bidi,
                 config.local_transport_params.initial_max_streams_uni,
                 config.max_stream_window,
+                &config.flow_control_config,
             ),
 
             odcid: None,
