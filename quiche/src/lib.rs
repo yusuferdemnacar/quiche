@@ -17065,5 +17065,6 @@ mod path;
 mod rand;
 mod ranges;
 mod recovery;
+pub mod scheduler;
 mod stream;
 mod tls;
