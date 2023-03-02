@@ -200,6 +200,34 @@ impl QlogStreamer {
         self.add_event(event)
     }
 
+    /// Writes a JSON-SEQ-serialized [Event] based on the provided [EventData]
+    /// and [std::time::Instant]. Also add path information.
+    pub fn add_event_data_with_instant_and_path(
+        &mut self, event_data: EventData, now: std::time::Instant, path_id: usize,
+    ) -> Result<()> {
+        if self.state != StreamerState::Ready {
+            return Err(Error::InvalidState);
+        }
+
+        let ty = EventType::from(&event_data);
+        if !EventImportance::from(ty).is_contained_in(&self.log_level) {
+            return Err(Error::Done);
+        }
+
+        let dur = if cfg!(test) {
+            std::time::Duration::from_secs(0)
+        } else {
+            now.duration_since(self.start_time)
+        };
+
+        let rel_time = dur.as_secs_f32() * 1000.0;
+        let mut event = Event::with_time(rel_time, event_data);
+
+        event.path_id = Some(path_id as u64);
+
+        self.add_event(event)
+    }
+
     /// Writes a JSON-SEQ-serialized [Event] using the provided [Event].
     pub fn add_event(&mut self, event: Event) -> Result<()> {
         if self.state != StreamerState::Ready {
