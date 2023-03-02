@@ -5856,7 +5856,8 @@ impl Connection {
 
         let handshake_status = self.handshake_status();
 
-        for (_, p) in self.paths.iter_mut() {
+        let multipath_enabled = self.is_multipath_enabled();
+        for (pid, p) in self.paths.iter_mut() {
             if let Some(timer) = p.closing_timer() {
                 if timer <= now {
                     trace!("{} path closing timeout expired", self.trace_id);
@@ -5884,8 +5885,12 @@ impl Connection {
                     self.lost_bytes += lost_bytes as u64;
 
                     qlog_with_type!(QLOG_METRICS, self.qlog, q, {
-                        if let Some(ev_data) = p.recovery.maybe_qlog() {
-                            q.add_event_data_with_instant(ev_data, now).ok();
+                        for ev_data in p.recovery.maybe_qlog().into_iter() {
+                            if multipath_enabled {
+                                q.add_event_data_with_instant_and_path(ev_data, now, pid).ok();
+                            } else {
+                                q.add_event_data_with_instant(ev_data, now).ok();
+                            }
                         }
                     });
                 }

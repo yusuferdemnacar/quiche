@@ -46,6 +46,8 @@ use qlog::events::EventData;
 
 use smallvec::SmallVec;
 
+use slab::Slab;
+
 // Loss Recovery
 const INITIAL_PACKET_THRESHOLD: u64 = 3;
 
@@ -173,6 +175,9 @@ pub struct Recovery {
 
     #[cfg(feature = "qlog")]
     qlog_metrics: QlogMetrics,
+
+    #[cfg(feature = "qlog")]
+    qlog_events: Slab<EventData>,
 
     // The maximum size of a data aggregate scheduled and
     // transmitted together.
@@ -303,6 +308,9 @@ impl Recovery {
 
             #[cfg(feature = "qlog")]
             qlog_metrics: QlogMetrics::default(),
+
+            #[cfg(feature = "qlog")]
+            qlog_events: Slab::with_capacity(10),
 
             bbr_state: bbr::State::new(),
 
@@ -1001,6 +1009,42 @@ impl Recovery {
                         unacked.pkt_num,
                         epoch
                     );
+
+                    #[cfg(feature = "qlog")] {
+                        let packet_type = match epoch {
+                            packet::Epoch::Initial => qlog::events::quic::PacketType::Initial,
+                            packet::Epoch::Handshake => qlog::events::quic::PacketType::Handshake,
+                            packet::Epoch::Application => qlog::events::quic::PacketType::OneRtt,
+                        };
+                        let trigger =
+                            if unacked.time_sent <= lost_send_time {
+                                Some(qlog::events::quic::PacketLostTrigger::TimeThreshold)
+                            } else if largest_acked.1 >= unacked.pkt_num.1 + self.pkt_thresh {
+                                Some(qlog::events::quic::PacketLostTrigger::ReorderingThreshold)
+                            } else {
+                                None
+                            };
+                        let event = qlog::events::EventData::PacketLost(
+                            qlog::events::quic::PacketLost {
+                                header: Some(qlog::events::quic::PacketHeader {
+                                    packet_type: packet_type,
+                                    packet_number: unacked.pkt_num.1,
+                                    flags: None,
+                                    token: None,
+                                    length: None,
+                                    version: None,
+                                    scil: None,
+                                    dcil: None,
+                                    scid: None,
+                                    dcid: None,
+                                }),
+                                frames: None,
+                                trigger: trigger,
+                            }
+                        );
+
+                        self.qlog_events.insert(event);
+                    }
                 }
 
                 lost_packets += 1;
@@ -1134,7 +1178,7 @@ impl Recovery {
     }
 
     #[cfg(feature = "qlog")]
-    pub fn maybe_qlog(&mut self) -> Option<EventData> {
+    pub fn maybe_qlog(&mut self) -> Vec<EventData> {
         let qlog_metrics = QlogMetrics {
             min_rtt: self.min_rtt,
             smoothed_rtt: self.rtt(),
@@ -1146,7 +1190,13 @@ impl Recovery {
             pacing_rate: self.pacer.rate(),
         };
 
-        self.qlog_metrics.maybe_update(qlog_metrics)
+        let mut events: Vec<EventData> = self.qlog_events.drain().collect();
+
+        if let Some(e) = self.qlog_metrics.maybe_update(qlog_metrics) {
+            events.push(e);
+        }
+
+        events
     }
 
     pub fn send_quantum(&self) -> usize {
