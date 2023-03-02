@@ -770,6 +770,10 @@ impl Recovery {
         self.max_datagram_size
     }
 
+    pub fn bytes_in_flight(&self) -> usize {
+        self.bytes_in_flight
+    }
+
     pub fn update_max_datagram_size(&mut self, new_max_datagram_size: usize) {
         let max_datagram_size =
             cmp::min(self.max_datagram_size, new_max_datagram_size);
