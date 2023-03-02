@@ -1148,6 +1148,11 @@ impl Config {
         self.cc_algorithm = algo;
     }
 
+    /// Get the name of the congestion control algorithm used.
+    pub fn get_cc_algorithm_name(&self) -> String {
+        self.cc_algorithm.to_string()
+    }
+
     /// Configures whether to enable HyStart++.
     ///
     /// The default value is `true`.

@@ -26,6 +26,7 @@
 
 use std::cmp;
 
+use std::fmt;
 use std::str::FromStr;
 
 use std::time::Duration;
@@ -1232,6 +1233,16 @@ impl FromStr for CongestionControlAlgorithm {
             "bbr" => Ok(CongestionControlAlgorithm::BBR),
 
             _ => Err(crate::Error::CongestionControl),
+        }
+    }
+}
+
+impl fmt::Display for CongestionControlAlgorithm {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            CongestionControlAlgorithm::Reno => write!(f, "Reno"),
+            CongestionControlAlgorithm::CUBIC => write!(f, "CUBIC"),
+            CongestionControlAlgorithm::BBR => write!(f, "BBR"),
         }
     }
 }
