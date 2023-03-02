@@ -2836,13 +2836,22 @@ impl Connection {
                     trigger: None,
                 });
 
-            q.add_event_data_with_instant(ev_data, now).ok();
+            if self.paths.multipath() {
+                q.add_event_data_with_instant_and_path(ev_data, now, recv_pid).ok();
+            } else {
+                q.add_event_data_with_instant(ev_data, now).ok();
+            }
         });
 
         qlog_with_type!(QLOG_PACKET_RX, self.qlog, q, {
             let recv_path = self.paths.get_mut(recv_pid)?;
-            if let Some(ev_data) = recv_path.recovery.maybe_qlog() {
-                q.add_event_data_with_instant(ev_data, now).ok();
+
+            for ev_data in recv_path.recovery.maybe_qlog().into_iter() {
+                if self.paths.multipath() {
+                    q.add_event_data_with_instant_and_path(ev_data, now, recv_pid).ok();
+                } else {
+                    q.add_event_data_with_instant(ev_data, now).ok();
+                }
             }
         });
 
@@ -4117,6 +4126,7 @@ impl Connection {
             }
         }
 
+        let multipath_enabled = self.paths.multipath();
         let path = self.paths.get_mut(send_pid)?;
 
         // Create CONNECTION_CLOSE frame. Try to send this only on the active
@@ -4547,7 +4557,11 @@ impl Connection {
                         trigger: None,
                     });
 
-                q.add_event_data_with_instant(ev_data, now).ok();
+                if multipath_enabled {
+                    q.add_event_data_with_instant_and_path(ev_data, now, send_pid).ok();
+                } else {
+                    q.add_event_data_with_instant(ev_data, now).ok();
+                }
             }
         });
 
@@ -4611,8 +4625,12 @@ impl Connection {
         );
 
         qlog_with_type!(QLOG_METRICS, self.qlog, q, {
-            if let Some(ev_data) = path.recovery.maybe_qlog() {
-                q.add_event_data_with_instant(ev_data, now).ok();
+            for ev_data in path.recovery.maybe_qlog().into_iter() {
+                if multipath_enabled {
+                    q.add_event_data_with_instant_and_path(ev_data, now, send_pid).ok();
+                } else {
+                    q.add_event_data_with_instant(ev_data, now).ok();
+                }
             }
         });
 
