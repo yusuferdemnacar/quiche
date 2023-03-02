@@ -189,12 +189,16 @@ pub struct Recovery {
 
     /// How many non-ack-eliciting packets have been sent.
     outstanding_non_ack_eliciting: usize,
+
+    /// Option for constant CCA
+    constant_cwnd: Option<usize>,
 }
 
 pub struct RecoveryConfig {
     max_send_udp_payload_size: usize,
     pub max_ack_delay: Duration,
     cc_ops: &'static CongestionControlOps,
+    constant_cwnd: Option<usize>,
     hystart: bool,
     pacing: bool,
     max_pacing_rate: Option<u64>,
@@ -206,6 +210,7 @@ impl RecoveryConfig {
             max_send_udp_payload_size: config.max_send_udp_payload_size,
             max_ack_delay: Duration::ZERO,
             cc_ops: config.cc_algorithm.into(),
+            constant_cwnd: config.constant_cwnd,
             hystart: config.hystart,
             pacing: config.pacing,
             max_pacing_rate: config.max_pacing_rate,
@@ -316,6 +321,8 @@ impl Recovery {
             bbr_state: bbr::State::new(),
 
             outstanding_non_ack_eliciting: 0,
+
+            constant_cwnd: recovery_config.constant_cwnd,
         }
     }
 
@@ -1213,11 +1220,13 @@ impl Recovery {
 #[repr(C)]
 pub enum CongestionControlAlgorithm {
     /// Reno congestion control algorithm. `reno` in a string form.
-    Reno  = 0,
+    Reno     = 0,
     /// CUBIC congestion control algorithm (default). `cubic` in a string form.
-    CUBIC = 1,
+    CUBIC    = 1,
     /// BBR congestion control algorithm. `bbr` in a string form.
-    BBR   = 2,
+    BBR      = 2,
+    /// Constant congestion control algorithm. `constant` in string form.
+    Constant = 3,
 }
 
 impl FromStr for CongestionControlAlgorithm {
@@ -1231,6 +1240,7 @@ impl FromStr for CongestionControlAlgorithm {
             "reno" => Ok(CongestionControlAlgorithm::Reno),
             "cubic" => Ok(CongestionControlAlgorithm::CUBIC),
             "bbr" => Ok(CongestionControlAlgorithm::BBR),
+            "constant" => Ok(CongestionControlAlgorithm::Constant),
 
             _ => Err(crate::Error::CongestionControl),
         }
@@ -1243,6 +1253,7 @@ impl fmt::Display for CongestionControlAlgorithm {
             CongestionControlAlgorithm::Reno => write!(f, "Reno"),
             CongestionControlAlgorithm::CUBIC => write!(f, "CUBIC"),
             CongestionControlAlgorithm::BBR => write!(f, "BBR"),
+            CongestionControlAlgorithm::Constant => write!(f, "Constant"),
         }
     }
 }
@@ -1287,6 +1298,7 @@ impl From<CongestionControlAlgorithm> for &'static CongestionControlOps {
             CongestionControlAlgorithm::Reno => &reno::RENO,
             CongestionControlAlgorithm::CUBIC => &cubic::CUBIC,
             CongestionControlAlgorithm::BBR => &bbr::BBR,
+            CongestionControlAlgorithm::Constant => &constant::CONSTANT,
         }
     }
 }
@@ -2350,3 +2362,4 @@ mod hystart;
 mod pacer;
 mod prr;
 mod reno;
+mod constant;

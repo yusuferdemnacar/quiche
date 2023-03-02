@@ -713,6 +713,7 @@ pub struct Config {
     grease: bool,
 
     cc_algorithm: CongestionControlAlgorithm,
+    constant_cwnd: Option<usize>,
 
     hystart: bool,
 
@@ -731,6 +732,28 @@ pub struct Config {
 
     /// The flow control configuration.
     pub flow_control_config: flowcontrol::FlowControlConfig,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+        .field("local_transport_params", &self.local_transport_params)
+        .field("version", &self.version)
+        .field("application_protos", &self.application_protos)
+        .field("grease", &self.grease)
+        .field("cc_algorithm", &self.cc_algorithm)
+        .field("constant_cwnd", &self.constant_cwnd)
+        .field("hystart", &self.hystart)
+        .field("pacing", &self.pacing)
+        .field("dgram_recv_max_queue_len", &self.dgram_recv_max_queue_len)
+        .field("dgram_send_max_queue_len", &self.dgram_send_max_queue_len)
+        .field("max_send_udp_payload_size", &self.max_send_udp_payload_size)
+        .field("max_connection_window", &self.max_connection_window)
+        .field("max_stream_window", &self.max_stream_window)
+        .field("disable_dcid_reuse", &self.disable_dcid_reuse)
+        .field("flow_control_config", &self.flow_control_config)
+        .finish()
+    }
 }
 
 // See https://quicwg.org/base-drafts/rfc9000.html#section-15
@@ -777,6 +800,7 @@ impl Config {
             application_protos: Vec::new(),
             grease: true,
             cc_algorithm: CongestionControlAlgorithm::CUBIC,
+            constant_cwnd: None,
             hystart: true,
             pacing: true,
             max_pacing_rate: None,
@@ -1158,6 +1182,12 @@ impl Config {
     /// Get the name of the congestion control algorithm used.
     pub fn get_cc_algorithm_name(&self) -> String {
         self.cc_algorithm.to_string()
+    }
+
+    /// Set the constant cwnd for the constant congestion control algorithm.
+    /// Ignored by other CCAs.
+    pub fn set_constant_cwnd(&mut self, cwnd: usize) {
+        self.constant_cwnd = Some(cwnd);
     }
 
     /// Configures whether to enable HyStart++.
