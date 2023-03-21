@@ -811,6 +811,12 @@ pub struct RecvBuf {
 
     /// Whether incoming data is validated but not buffered.
     drain: bool,
+
+    #[cfg(feature = "qlog")]
+    prev_off: u64,
+
+    #[cfg(feature = "qlog")]
+    prev_len: u64,
 }
 
 impl RecvBuf {
@@ -1057,6 +1063,24 @@ impl RecvBuf {
     }
 
     #[cfg(feature = "qlog")]
+    pub fn maybe_qlog(&mut self) -> Option<qlog::events::quic::RecvBufUpdated> {
+        let mut ev = qlog::events::quic::RecvBufUpdated { ..Default::default() };
+        if self.prev_off != self.off {
+            ev.app_offset = Some(self.off);
+            self.prev_off = self.off;
+        }
+        if self.prev_len != self.len {
+            ev.max_offset = Some(self.len);
+            self.prev_len = self.len;
+        }
+        if ev.app_offset.is_some() || ev.max_offset.is_some() {
+            ev.size = Some(self.len - self.off);
+            Some(ev)
+        } else {
+            None
+        }
+    }
+
     #[cfg(feature = "qlog")]
     pub fn maybe_qlog_flow_control(&mut self) -> Option<qlog::events::quic::FlowControlUpdated> {
         self.flow_control.maybe_qlog()

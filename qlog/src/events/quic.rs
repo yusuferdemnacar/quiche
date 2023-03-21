@@ -310,6 +310,7 @@ pub enum RecoveryEventType {
     MarkedForRetransmit,
     ConnectionFlowControlUpdated,
     StreamFlowControlUpdated,
+    RecvBufUpdated,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -826,6 +827,15 @@ pub struct FlowControlUpdated {
     pub max_data: Option<u64>,
     pub window: Option<u64>,
     pub max_window: Option<u64>,
+}
+
+#[serde_with::skip_serializing_none]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+pub struct RecvBufUpdated {
+    pub stream_id: Option<u64>,
+    pub app_offset: Option<u64>,
+    pub max_offset: Option<u64>,
+    pub size: Option<u64>,
 }
 
 #[cfg(test)]

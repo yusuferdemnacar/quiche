@@ -223,6 +223,8 @@ impl From<EventType> for EventImportance {
                 EventImportance::Base,
             EventType::RecoveryEventType(RecoveryEventType::StreamFlowControlUpdated) =>
                 EventImportance::Base,
+            EventType::RecoveryEventType(RecoveryEventType::RecvBufUpdated) =>
+                EventImportance::Extra,
 
             EventType::Http3EventType(Http3EventType::ParametersSet) =>
                 EventImportance::Base,
@@ -403,6 +405,9 @@ impl From<&EventData> for EventType {
             EventData::StreamFlowControlUpdated { .. } =>
                 EventType::RecoveryEventType(RecoveryEventType::StreamFlowControlUpdated),
 
+            EventData::RecvBufUpdated { .. } =>
+                EventType::RecoveryEventType(RecoveryEventType::RecvBufUpdated),
+
             EventData::H3ParametersSet { .. } =>
                 EventType::Http3EventType(Http3EventType::ParametersSet),
             EventData::H3ParametersRestored { .. } =>
@@ -568,6 +573,9 @@ pub enum EventData {
 
     #[serde(rename = "recovery:stream_flow_control_updated")]
     StreamFlowControlUpdated(quic::FlowControlUpdated),
+
+    #[serde(rename = "recovery:recv_buf_updated")]
+    RecvBufUpdated(quic::RecvBufUpdated),
 
     // HTTP/3
     #[serde(rename = "http:parameters_set")]

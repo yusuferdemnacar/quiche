@@ -1722,6 +1722,10 @@ const QLOG_STREAM_FC_METRICS: EventType =
     EventType::RecoveryEventType(RecoveryEventType::StreamFlowControlUpdated);
 
 #[cfg(feature = "qlog")]
+const QLOG_RECV_BUF_METRICS: EventType =
+    EventType::RecoveryEventType(RecoveryEventType::RecvBufUpdated);
+
+#[cfg(feature = "qlog")]
 struct QlogInfo {
     streamer: Option<qlog::streamer::QlogStreamer>,
     logged_peer_params: bool,
@@ -4878,6 +4882,15 @@ impl Connection {
             },
         };
 
+        qlog_with_type!(QLOG_RECV_BUF_METRICS, self.qlog, q, {
+            if let Some(mut ev) = stream.recv.maybe_qlog() {
+                ev.stream_id = Some(stream_id);
+                let ev_data = qlog::events::EventData::RecvBufUpdated(ev);
+                let now = time::Instant::now();
+                q.add_event_data_with_instant(ev_data, now).ok();
+            }
+        });
+
         self.flow_control.add_consumed(read as u64);
 
         let readable = stream.is_readable();
@@ -7125,6 +7138,9 @@ impl Connection {
     ) -> Result<()> {
         trace!("{} rx frm {:?}", self.trace_id, frame);
 
+        #[cfg(feature = "qlog")]
+        let mut qlog_event: Option<EventData> = None;
+
         match frame {
             frame::Frame::Padding { .. } => (),
 
@@ -7378,6 +7394,15 @@ impl Connection {
                 let was_draining = stream.is_draining();
 
                 stream.recv.write(data)?;
+
+                let stream = &mut*stream;
+
+                #[cfg(feature = "qlog")]
+                if let Some(mut ev) = stream.recv.maybe_qlog() {
+                    ev.stream_id = Some(stream_id);
+                    let ev_data = qlog::events::EventData::RecvBufUpdated(ev);
+                    qlog_event = Some(ev_data);
+                }
 
                 if !was_readable && stream.is_readable() {
                     self.streams.mark_readable(stream_id, true);
@@ -7732,6 +7757,14 @@ impl Connection {
                 self.paths.on_path_status_received(pid, seq_num, status);
             },
         };
+
+        #[cfg(feature = "qlog")]
+        if let Some(ev) = qlog_event {
+            qlog_with_type!(QLOG_RECV_BUF_METRICS, self.qlog, q, {
+                q.add_event_data_with_instant(ev, now).ok();
+            });
+        }
+
         Ok(())
     }
 
