@@ -1057,7 +1057,8 @@ impl RecvBuf {
     }
 
     #[cfg(feature = "qlog")]
-    pub fn maybe_qlog(&mut self) -> Option<qlog::events::quic::FlowControlUpdated> {
+    #[cfg(feature = "qlog")]
+    pub fn maybe_qlog_flow_control(&mut self) -> Option<qlog::events::quic::FlowControlUpdated> {
         self.flow_control.maybe_qlog()
     }
 

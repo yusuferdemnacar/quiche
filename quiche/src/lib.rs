@@ -1716,6 +1716,8 @@ const QLOG_METRICS: EventType =
 #[cfg(feature = "qlog")]
 const QLOG_CONN_FC_METRICS: EventType =
     EventType::RecoveryEventType(RecoveryEventType::ConnectionFlowControlUpdated);
+
+#[cfg(feature = "qlog")]
 const QLOG_STREAM_FC_METRICS: EventType =
     EventType::RecoveryEventType(RecoveryEventType::StreamFlowControlUpdated);
 
@@ -4042,7 +4044,7 @@ impl Connection {
 
                     #[cfg(feature="qlog")]
                     qlog_with_type!(QLOG_STREAM_FC_METRICS, self.qlog, q, {
-                        if let Some(mut ev) = stream.recv.maybe_qlog() {
+                        if let Some(mut ev) = stream.recv.maybe_qlog_flow_control() {
                             ev.stream_id = Some(stream_id);
                             let ev_data = qlog::events::EventData::StreamFlowControlUpdated(ev);
                             q.add_event_data_with_instant(ev_data, now).ok();
@@ -7106,7 +7108,7 @@ impl Connection {
         #[cfg(feature="qlog")]
         if let Ok(stream) = stream.as_mut() {
             qlog_with_type!(QLOG_STREAM_FC_METRICS, self.qlog, q, {
-                if let Some(mut ev) = stream.recv.maybe_qlog() {
+                if let Some(mut ev) = stream.recv.maybe_qlog_flow_control() {
                     ev.stream_id = Some(id);
                     let ev_data = qlog::events::EventData::StreamFlowControlUpdated(ev);
                     q.add_event_data_now(ev_data).ok();
