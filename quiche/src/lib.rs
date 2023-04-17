@@ -2107,6 +2107,22 @@ impl Connection {
         self.qlog.streamer.as_mut()?.add_event(event).ok()
     }
 
+    /// Returns whether the qlog writer has flushed all queued events.
+    #[cfg(feature = "qlog")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "qlog")))]
+    pub fn qlog_writer_drained(&self) -> bool {
+        self.qlog.streamer.as_ref().map_or(true, |v| v.writer_drained())
+    }
+
+    /// Await the termination of the qlog writer thread that will follow a call to finish_log()
+    /// once the writer has drained the event queue.
+    /// This method is not thread-safe.
+    #[cfg(feature = "qlog")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "qlog")))]
+    pub fn await_qlog_writer_drained(&mut self) {
+        self.qlog.streamer.as_mut().map(|v| v.await_writer_drained());
+    }
+
     /// Configures the given session for resumption.
     ///
     /// On the client, this can be used to offer the given serialized session,
