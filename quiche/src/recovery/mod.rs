@@ -47,6 +47,7 @@ use qlog::events::EventData;
 
 use smallvec::SmallVec;
 
+#[cfg(feature = "qlog")]
 use slab::Slab;
 
 // Loss Recovery

@@ -27,6 +27,7 @@
 use std::time::Duration;
 use std::time::Instant;
 
+#[cfg(feature = "qlog")]
 use qlog::events::quic::FlowControlUpdated;
 
 #[derive(Debug,Copy,Clone)]
@@ -132,6 +133,7 @@ impl FlowControl {
 
             max_window,
 
+            #[cfg(feature = "qlog")]
             qlog_event: Some(FlowControlUpdated {
                 stream_id: None,
                 max_data: Some(max_data),
