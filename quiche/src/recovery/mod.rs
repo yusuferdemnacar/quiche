@@ -544,6 +544,8 @@ impl Recovery {
                     }
 
                     self.lost_spurious_count += 1;
+                    trace!("spurious loss no {:?} of {}: time_thresh={}",
+                        unacked.pkt_num, self.time_thresh, self.lost_spurious_count);
                     continue;
                 }
 
