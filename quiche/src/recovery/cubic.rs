@@ -243,6 +243,8 @@ fn on_packet_acked(
         if new_lost < rollback_threshold {
             let did_rollback = rollback(r);
 
+            trace!("rolled backed since {} < {}: {}", new_lost, rollback_threshold, did_rollback);
+
             if did_rollback {
                 return;
             }
