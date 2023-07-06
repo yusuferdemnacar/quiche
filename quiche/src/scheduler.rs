@@ -71,10 +71,11 @@ impl MinRTT {
                     .iter()
                     .filter(|(id, p)| {
                     log::trace!(
-                        "path= {} rtt= {} cwnd= {} active= {}",
+                        "path={} rtt={} cwnd={}/{} active={}",
                         id,
                         p.recovery.rtt().as_millis(),
                         p.recovery.cwnd_available(),
+                        p.recovery.cwnd(),
                         p.active()
                     );
                         // Follow the filter provided as parameters.
@@ -88,7 +89,8 @@ impl MinRTT {
                     .min_by_key(|(_, p)| p.recovery.rtt())
             {
                 log::trace!(
-                    "minRTT best path: {} -> {}",
+                    "minRTT best path: {}, {} -> {}",
+                    p.0,
                     p.1.local_addr(),
                     p.1.peer_addr()
                 );
@@ -219,15 +221,6 @@ impl MultipathScheduler for Blest {
             let fast_bytes_estimate =
                 (fast_bytes_estimate * self.lambda_100) / 100;
 
-            trace!(
-                "numrtts= {} mss= {} cwnd= {} lambda= {} fast_bytes= {}",
-                num_rtts,
-                mss_fast,
-                fast_path.recovery.cwnd(),
-                self.lambda_100,
-                fast_bytes_estimate
-            );
-
             // available_bytes in the send window is just conn.tx_cap ?
             // => NO! conn.tx_cap is only relevant for send_stream.
             // will always be 0 here since techically we cannot send anymore
@@ -246,19 +239,24 @@ impl MultipathScheduler for Blest {
             let available_bytes = available_bytes - inflight_slow;
 
             trace!(
-                "fast_bytes= {} available_bytes= {}",
+                "numrtts={} mss={} cwnd={} lambda={} fast_bytes={} available_bytes={}",
+                num_rtts,
+                mss_fast,
+                fast_path.recovery.cwnd(),
+                self.lambda_100,
                 fast_bytes_estimate,
                 available_bytes
             );
 
             if fast_bytes_estimate > available_bytes {
-                log::trace!("BLEST don't send",);
+                log::trace!("BLEST don't send on path {}", best_id);
                 return None;
             }
         }
 
         log::trace!(
-            "BLEST send best path: {} -> {}",
+            "BLEST send best path: {}, {} -> {}",
+            best_id,
             best_path.local_addr(),
             best_path.peer_addr()
         );
