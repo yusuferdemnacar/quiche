@@ -126,10 +126,15 @@ impl QlogStreamer {
             writer.as_mut().write_all(b"\n").ok();
 
             loop {
-                let event = match ch_receiver.recv() {
+                let event = match ch_receiver.recv_timeout(std::time::Duration::from_millis(500)) {
                     Ok(v) => v,
-                    Err(_) => {
+                    Err(e) => {
                         writer.as_mut().flush().ok();
+                        if e == crossbeam_channel::RecvTimeoutError::Timeout {
+                            // Flush on timeout but don't terminate the qlog writer
+                            continue;
+                        }
+                        // Terminate if the channel was closed
                         return;
                     }
                 };
