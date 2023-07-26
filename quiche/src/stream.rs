@@ -736,6 +736,19 @@ impl Stream {
     pub fn is_draining(&self) -> bool {
         self.recv.drain
     }
+
+    pub fn stats(&self) -> StreamStats {
+        StreamStats {
+            send_capacity: self.send.max_data - self.send.off_front(),
+        }
+    }
+}
+
+/// Statistics about a stream.
+#[derive(Clone,Debug)]
+pub struct StreamStats {
+    /// The outgoing flow control capacity
+    pub send_capacity: u64
 }
 
 /// Returns true if the stream was created locally.

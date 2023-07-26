@@ -6821,6 +6821,11 @@ impl Connection {
         self.paths.iter().map(|(_, p)| p.stats())
     }
 
+    /// Returns statistics about stream stream_id.
+    pub fn stream_stats(&self, stream_id: u64) -> Option<stream::StreamStats> {
+        self.streams.get(stream_id).map(|s| s.stats())
+    }
+
     /// Returns whether or not this is a server-side connection.
     pub fn is_server(&self) -> bool {
         self.is_server
