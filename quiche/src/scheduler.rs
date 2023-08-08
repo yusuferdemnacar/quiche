@@ -1,5 +1,6 @@
 //! # Multipath Schedulers
 //!
+use crate::PathStatus;
 use crate::path::Path;
 use crate::Connection;
 use crate::Result;
@@ -9,6 +10,18 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use std::time::Instant;
 
+/// Get all paths that require probing
+pub fn get_probing_paths(conn: &Connection) -> impl Iterator<Item = (SocketAddr, SocketAddr)> + '_ {
+    conn
+        .paths
+        .iter()
+        .filter(|(_, p)| p.active_dcid_seq.is_some())
+        .filter(|(_, p)| p.probing_required())
+        .filter(|(_, p)| p.recovery.cwnd_available() > 10) // PATH_CHALLENGE = 8 bytes
+        .map(|(_, p)| (p.local_addr(), p.peer_addr()))
+}
+
+/// Get a path that requires probing
 fn get_probing_path(conn: &Connection) -> Option<(SocketAddr, SocketAddr)> {
     if conn.is_established() {
         let mut probing = conn
@@ -116,6 +129,130 @@ impl MultipathScheduler for MinRTT {
         self._get_best_path(conn)
             .map(|(_, p)| (p.local_addr(), p.peer_addr()))
     }
+}
+#[derive(Debug)]
+/// Round robin multipath scheduler
+pub struct RoundRobin {
+    prev_path: usize,
+}
+
+impl Default for RoundRobin {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RoundRobin {
+    /// Create a new RoundRobin multipath scheduler
+    pub fn new() -> RoundRobin {
+        RoundRobin { prev_path: 0 }
+    }
+
+    fn get_best_data_path<'a>(&mut self, conn: &'a Connection, consider_unavailable: bool, consider_full_cwnd: bool) -> Option<usize> {
+        // let mut consider_standby = false; // TODO: implement
+        let av_paths: Vec<_> = conn
+                .paths
+                .iter()
+                .filter(|(path_id, p)| {
+                    trace!("RR({}, {}): path {} status={:?} active={} ({:?} {:?} {}) cwnd={}/{} pto_count={}",
+                        consider_unavailable, consider_full_cwnd,
+                        path_id, p.status(),
+                        p.active(), "?", "?", p.active_dcid_seq.is_some(),
+                        p.recovery.cwnd_available(), p.recovery.cwnd(), p.recovery.pto_count);
+
+                    if !consider_unavailable && p.status() != PathStatus::Available {
+                        return false;
+                    }
+                    if !consider_full_cwnd && p.recovery.cwnd_available() == 0 {
+                        return false;
+                    }
+                    p.active()
+                })
+                .collect();
+
+        if av_paths.is_empty() {
+            trace!("RR: no path for stream data available");
+            return None
+        }
+        let (path_id, path) =
+            av_paths.iter().find(|(path_id, _)| *path_id > self.prev_path).unwrap_or(&av_paths[0]);
+        self.prev_path = *path_id;
+        trace!("RR: for stream: {} ({} av_paths), {} -> {}", path_id, av_paths.len(), path.local_addr(), path.peer_addr());
+        return Some(*path_id);
+    }
+
+    fn get_best_ack_path<'a>(&mut self, conn: &'a Connection) -> Option<usize> {
+        // When using multiple packet number spaces, let's force ACK_MP sending
+        // on their corresponding paths.
+        if conn.is_multipath_enabled() {
+            if let Some(pid) =
+                conn.pkt_num_spaces
+                    .spaces
+                    .application_data_space_ids()
+                    .find_map(|seq| {
+                        conn.pkt_num_spaces
+                            .is_ready(crate::packet::Epoch::Application, Some(seq))
+                            .then(|| {
+                                conn.ids.get_scid(seq).ok().and_then(|e| {
+                                    e.path_id.and_then(|pid| {
+                                        conn.paths.get(pid).ok().and_then(|p| {
+                                            (p.active() && p.status() == PathStatus::Available).then_some(pid)
+                                        })
+                                    })
+                                })
+                            })
+                            .flatten()
+                    })
+            {
+                trace!("RR: schedule ACKs on path {}", pid);
+                return Some(pid);
+            }
+        }
+        trace!("RR: not scheduling path for ACKs");
+        None
+    }
+
+    fn get_sp_fallback<'a>(&mut self, conn: &'a Connection) -> Option<usize> {
+        // Get a path for single-path connections
+        if let Some((pid, _p)) = conn.paths.get_active_with_pid() {
+            trace!("RR: SP fallback: path {}", pid);
+            Some(pid)
+        } else {
+            trace!("RR: SP fallback: no path");
+            None
+        }
+    }
+}
+
+
+impl MultipathScheduler for RoundRobin {
+    fn get_best_path<'a>(&mut self, conn: &'a Connection) -> Option<(SocketAddr, SocketAddr)> {
+        // if let Some(p) = get_probing_path(conn) {
+        //     log::debug!("RR probe path: {} -> {}", p.0, p.1);
+        //     return Some(p);
+        // }
+
+        if !conn.paths.multipath() {
+            return resolve_pid(conn, self.get_sp_fallback(conn));
+        }
+
+        let dgrams_to_emit = conn.dgram_send_queue.has_pending();
+        let stream_to_emit = conn.streams.has_flushable();
+        let scheduled_pid = if dgrams_to_emit || stream_to_emit {
+            self.get_best_data_path(conn, false, false)
+        } else {
+            self.get_best_ack_path(conn)
+        }
+        .or_else(|| self.get_best_data_path(conn, false, true));
+
+        resolve_pid(conn, scheduled_pid)
+    }
+}
+
+fn resolve_pid<'a>(conn: &'a Connection, path_id: Option<usize>) -> Option<(SocketAddr, SocketAddr)> {
+    let path_id = path_id?;
+    let path = conn.paths.get(path_id).ok()?;
+    Some((path.local_addr(), path.peer_addr()))
 }
 
 /// The blest scheduler
