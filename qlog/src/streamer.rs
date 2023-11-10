@@ -121,15 +121,15 @@ impl QlogStreamer {
         let qlog = self.qlog.take().unwrap();
 
         let handle = thread::spawn(move|| {
-            writer.as_mut().write_all(b"").ok();
+            writer.write_all(b"").ok();
             serde_json::to_writer(writer.as_mut(), &qlog).ok();
-            writer.as_mut().write_all(b"\n").ok();
+            writer.write_all(b"\n").ok();
 
             loop {
                 let event = match ch_receiver.recv_timeout(std::time::Duration::from_millis(500)) {
                     Ok(v) => v,
                     Err(e) => {
-                        writer.as_mut().flush().ok();
+                        writer.flush().map_err(|e| eprintln!("qlog: Failed flushing log: {}", e)).ok();
                         if e == crossbeam_channel::RecvTimeoutError::Timeout {
                             // Flush on timeout but don't terminate the qlog writer
                             continue;
@@ -139,10 +139,10 @@ impl QlogStreamer {
                     }
                 };
 
-                writer.as_mut().write_all(b"").ok();
-                serde_json::to_writer(writer.as_mut(), &event).ok();
+                writer.write_all(b"").map_err(|e| eprintln!("qlog: Failed writing r5: {}", e)).ok();
+                serde_json::to_writer(&mut writer, &event).map_err(|e| eprintln!("Failed serde_json writer: {}", e)).ok();
                     // .map_err(|_| Error::Done)?;
-                writer.as_mut().write_all(b"\n").ok();//?;
+                writer.write_all(b"\n").map_err(|e| eprintln!("qlog: Failed writing newline: {}", e)).ok();
             }
         });
 

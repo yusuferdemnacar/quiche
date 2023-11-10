@@ -2088,7 +2088,7 @@ impl Connection {
             writer,
         );
 
-        streamer.start_log().ok();
+        streamer.start_log().map_err(|e| error!("Failed to start qlogger: {}", e)).ok();
 
         let ev_data = self
             .local_transport_params
