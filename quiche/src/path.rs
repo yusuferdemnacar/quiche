@@ -609,6 +609,11 @@ impl Path {
         matches!(self.status, PathStatus::Standby)
     }
 
+    #[inline]
+    pub fn status(&self) -> PathStatus {
+        self.status
+    }
+
     pub fn stats(&self) -> PathStats {
         PathStats {
             local_addr: self.local_addr,
