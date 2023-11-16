@@ -135,6 +135,7 @@ impl QlogStreamer {
                             continue;
                         }
                         // Terminate if the channel was closed
+                        eprintln!("qlog completely written, closing writer");
                         return;
                     }
                 };

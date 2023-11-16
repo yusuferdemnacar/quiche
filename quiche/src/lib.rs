@@ -3837,6 +3837,7 @@ impl Connection {
             // We first check if we should bundle the ACK_MP belonging to our
             // path. We only bundle additional ACK_MP from other paths if we
             // need to send one. This avoids sending ACK_MP frames endlessly.
+            #[allow(unused_mut)]
             let mut wrote_ack_mp = false;
             if let Some(active_scid_seq) = path.active_scid_seq {
                 let pns =
@@ -3861,7 +3862,9 @@ impl Connection {
 
                     if push_frame_to_pkt!(b, frames, frame, left) {
                         pns.ack_elicited = false;
-                        wrote_ack_mp = true;
+                        // Disable bundling of ACKs from other paths for now.
+                        // Receiving an ACK resets the PTO count of a broken path.
+                        // wrote_ack_mp = true;
                     }
                 }
                 if wrote_ack_mp {
@@ -4577,6 +4580,11 @@ impl Connection {
         }
 
         if ack_eliciting {
+            if multipath_enabled && path.recovery.loss_probes[epoch] > 0 {
+                // The loss probes should also be sent on another path in a
+                // multipath setting.
+                path.recovery.lost[epoch].extend_from_slice(frames.as_slice());
+            }
             path.needs_ack_eliciting = false;
             path.recovery.loss_probes[epoch] =
                 path.recovery.loss_probes[epoch].saturating_sub(1);

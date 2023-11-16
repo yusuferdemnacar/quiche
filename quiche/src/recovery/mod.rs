@@ -119,7 +119,7 @@ pub struct Recovery {
 
     loss_time: [Option<Instant>; packet::Epoch::count()],
 
-    sent: [VecDeque<Sent>; packet::Epoch::count()],
+    pub sent: [VecDeque<Sent>; packet::Epoch::count()],
 
     pub lost: [Vec<frame::Frame>; packet::Epoch::count()],
 
@@ -665,6 +665,11 @@ impl Recovery {
 
         self.pto_count += 1;
 
+        if self.pto_count == 1 {
+            let (packets, bytes) = self.mark_all_inflight_for_retransmission();
+            info!("Retransmit {} packets / {} bytes", packets, bytes);
+        }
+
         self.loss_probes[epoch] =
             cmp::min(self.pto_count as usize, MAX_PTO_PROBES_COUNT);
 
@@ -971,6 +976,36 @@ impl Recovery {
         (lost_packets, lost_bytes)
     }
 
+    /// Queue all inflight packets of this path for retransmission.
+    pub fn mark_all_inflight_for_retransmission(&mut self) -> (usize, usize) {
+        let mut retransmit_packets = 0;
+        let mut retransmit_bytes = 0;
+        for &e in packet::Epoch::epochs(
+            packet::Epoch::Initial..=packet::Epoch::Application,
+        ) {
+            for sent in self.sent[e].iter() {
+                if sent.time_acked.is_none() {
+                    self.lost[e].extend_from_slice(&sent.frames);
+                    if sent.in_flight {
+                        retransmit_bytes += sent.size;
+
+                        trace!(
+                            "packet {:?} marked for retransmission on epoch {}",
+                            sent.pkt_num,
+                            e
+                        );
+
+                        // Frames have already been removed from the packet.
+                    }
+
+                    retransmit_packets += 1;
+                }
+            }
+        }
+
+        (retransmit_packets, retransmit_bytes)
+    }
+
     fn detect_lost_packets(
         &mut self, epoch: packet::Epoch, now: Instant, trace_id: &str,
     ) -> (usize, usize) {
@@ -1217,6 +1252,15 @@ impl Recovery {
     pub fn send_quantum(&self) -> usize {
         self.send_quantum
     }
+
+    /// Return Some(Instant) at which the last ack-eliciting packet was sent on any epoch or
+    /// None if no ack-elicitig packet was ever sent.
+    pub fn last_sent_of_ack_eliciting_pkt(&self) -> Option<Instant> {
+        [packet::Epoch::Initial, packet::Epoch::Handshake, packet::Epoch::Application]
+            .iter()
+            .filter_map(|epoch| self.time_of_last_sent_ack_eliciting_pkt[*epoch])
+            .max()
+    }
 }
 
 /// Available congestion control algorithms.
@@ -1335,6 +1379,7 @@ impl std::fmt::Debug for Recovery {
         write!(f, "rttvar={:?} ", self.rttvar)?;
         write!(f, "loss_time={:?} ", self.loss_time)?;
         write!(f, "loss_probes={:?} ", self.loss_probes)?;
+        write!(f, "pto_count={:?} ", self.pto_count)?;
         write!(f, "cwnd={} ", self.congestion_window)?;
         write!(f, "ssthresh={} ", self.ssthresh)?;
         write!(f, "bytes_in_flight={} ", self.bytes_in_flight)?;

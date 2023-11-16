@@ -1,6 +1,7 @@
 //! # Multipath Schedulers
 //!
 use crate::PathStatus;
+use crate::packet::Epoch;
 use crate::path::Path;
 use crate::Connection;
 use crate::Result;
@@ -37,6 +38,34 @@ fn get_probing_path(conn: &Connection) -> Option<(usize, SocketAddr, SocketAddr)
     }
 
     return None;
+}
+
+/// Requests an ACK-elicitig packet on the frist path that has not sent
+/// an ACK-eliciting packet in the last N ms.
+pub fn probe_idle_paths(conn: &mut Connection) -> Option<(usize, SocketAddr, SocketAddr)> {
+    let timeout = Duration::from_millis(1000);
+
+    let idle_pid = conn.paths.iter()
+        .filter(|(_, p)| {
+            p.recovery
+                .last_sent_of_ack_eliciting_pkt()
+                .map(|s| timeout.saturating_sub(s.elapsed()) == Duration::ZERO)
+                .unwrap_or(false)
+        })
+        .nth(0)
+        .map(|(pid, _)| pid);
+
+        if let Some(pid) = idle_pid {
+            let p = conn.paths.get_mut(pid).unwrap();
+            let addrs = (p.local_addr(), p.peer_addr());
+            let cwnd_av = p.recovery.cwnd_available();
+            if cwnd_av > 0 && p.recovery.pto_count == 0 {
+                info!("MinRTT ping idle path {} with cwnd_av={}, pto={}", pid, p.recovery.cwnd_available(), p.recovery.pto_count);
+                conn.send_ack_eliciting_on_path(addrs.0, addrs.1).unwrap();
+                return Some((pid, addrs.0, addrs.1));
+            }
+        }
+        None
 }
 
 /// 3 = max paths
@@ -88,26 +117,27 @@ impl MinRTT {
         let mut consider_standby = false;
         loop {
             if let Some(p) = conn
-                    .paths
-                    .iter()
-                    .filter(|(id, p)| {
+                .paths
+                .iter()
+                .filter(|(id, p)| {
                     log::trace!(
-                        "path={} rtt={} cwnd={}/{} active={}",
+                        "path={} rtt={} cwnd={}/{} active={}, pto={}, lost_queued={}",
                         id,
                         p.recovery.rtt().as_millis(),
                         p.recovery.cwnd_available(),
                         p.recovery.cwnd(),
-                        p.active()
+                        p.active(),
+                        p.recovery.pto_count,
+                        !p.recovery.lost[Epoch::Application].is_empty(),
                     );
-                        // Follow the filter provided as parameters.
-                        // let local = from.map(|f| f == p.local_addr()).unwrap_or(true);
-                        // let peer = to.map(|t| t == p.peer_addr()).unwrap_or(true);
-                        // Favour non-standby paths first, only consider active ones with open CWND.
-                        // local && peer &&
-                    (consider_standby || !p.is_standby()) && p.active() && p.recovery.cwnd_available() > 0
-                    })
-                    // Lowest-latency first.
-                    .min_by_key(|(_, p)| p.recovery.rtt())
+                    (consider_standby || !p.is_standby())
+                    && p.active()
+                    && p.recovery.cwnd_available() > 0
+                    // Don't send on PTOed paths unless loss probes are queued (that will be reinjected by send_single)
+                    && (p.recovery.pto_count == 0 || p.recovery.cwnd_available() == usize::MAX)
+                })
+                // Lowest-latency first.
+                .min_by_key(|(_, p)| p.recovery.rtt())
             {
                 log::trace!(
                     "minRTT best path: {}, {} -> {}",
@@ -119,8 +149,9 @@ impl MinRTT {
             }
             if consider_standby || !conn.paths.consider_standby_paths() {
                 return None;
+            } else {
+                consider_standby = true;
             }
-            consider_standby = true;
         }
     }
 }
@@ -131,6 +162,11 @@ impl MultipathScheduler for MinRTT {
     ) -> Option<(SocketAddr, SocketAddr)> {
         if let Some(p) = get_probing_path(conn) {
             log::debug!("MinRTT probe path {}", p.0);
+            self.decisions[p.0] += 1;
+            return Some((p.1, p.2));
+        }
+
+        if let Some(p) = probe_idle_paths(conn) {
             self.decisions[p.0] += 1;
             return Some((p.1, p.2));
         }
