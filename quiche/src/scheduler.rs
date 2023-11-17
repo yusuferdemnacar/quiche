@@ -22,7 +22,7 @@ pub fn get_probing_paths(conn: &Connection) -> impl Iterator<Item = (SocketAddr,
 }
 
 /// Get a path that requires probing
-fn get_probing_path(conn: &Connection) -> Option<(SocketAddr, SocketAddr)> {
+fn get_probing_path(conn: &Connection) -> Option<(usize, SocketAddr, SocketAddr)> {
     if conn.is_established() {
         let mut probing = conn
             .paths
@@ -31,22 +31,28 @@ fn get_probing_path(conn: &Connection) -> Option<(SocketAddr, SocketAddr)> {
             // .filter(|(_, p)| to.is_none() || Some(p.peer_addr()) == to)
             .filter(|(_, p)| p.active_dcid_seq.is_some())
             .filter(|(_, p)| p.probing_required())
-            .map(|(_, p)| (p.local_addr(), p.peer_addr()));
+            .map(|(pid, p)| (pid, p.local_addr(), p.peer_addr()));
 
-        if let Some(pid) = probing.next() {
-            return Some(pid);
-        }
+        return probing.next();
     }
 
     return None;
 }
 
+/// 3 = max paths
+pub type SchedulingDecisions = [u64; 3];
+
 ///
 pub trait MultipathScheduler: Debug {
     ///
     fn get_best_path<'a>(
-        &mut self, conn: &'a Connection,
+        &mut self, conn: &'a mut Connection,
     ) -> Option<(SocketAddr, SocketAddr)>;
+
+
+    /// Returns the number of times each path was proposed for sending between
+    /// each call of this function
+    fn pop_scheduling_decisions(&mut self) -> SchedulingDecisions;
 
     /// send
     fn send(
@@ -63,12 +69,14 @@ pub trait MultipathScheduler: Debug {
 
 /// Default MinRTT scheduler
 #[derive(Debug, Default)]
-pub struct MinRTT;
+pub struct MinRTT {
+    decisions: SchedulingDecisions,
+}
 
 impl MinRTT {
     /// new minrtt scheduler
     pub fn new() -> Self {
-        MinRTT
+        MinRTT { decisions: [0,0,0] }
     }
     /// Internal get_best_path method,
     /// Taken from [`Connection::get_send_path_id()`]
@@ -119,20 +127,31 @@ impl MinRTT {
 
 impl MultipathScheduler for MinRTT {
     fn get_best_path<'a>(
-        &mut self, conn: &'a Connection,
+        &mut self, conn: &'a mut Connection,
     ) -> Option<(SocketAddr, SocketAddr)> {
         if let Some(p) = get_probing_path(conn) {
-            log::debug!("MinRTT probe path: {} -> {}", p.0, p.1);
-            return Some(p);
+            log::debug!("MinRTT probe path {}", p.0);
+            self.decisions[p.0] += 1;
+            return Some((p.1, p.2));
         }
 
         self._get_best_path(conn)
-            .map(|(_, p)| (p.local_addr(), p.peer_addr()))
+            .map(|(pid, p)| {
+                self.decisions[pid] += 1;
+                (p.local_addr(), p.peer_addr())
+            })
+    }
+
+    fn pop_scheduling_decisions(&mut self) -> SchedulingDecisions {
+        let d = self.decisions;
+        self.decisions = [0,0,0];
+        d
     }
 }
 #[derive(Debug)]
 /// Round robin multipath scheduler
 pub struct RoundRobin {
+    decisions: SchedulingDecisions,
     prev_path: usize,
 }
 
@@ -145,7 +164,7 @@ impl Default for RoundRobin {
 impl RoundRobin {
     /// Create a new RoundRobin multipath scheduler
     pub fn new() -> RoundRobin {
-        RoundRobin { prev_path: 0 }
+        RoundRobin { decisions: [0,0,0], prev_path: 0 }
     }
 
     fn get_best_data_path<'a>(&mut self, conn: &'a Connection, consider_unavailable: bool, consider_full_cwnd: bool) -> Option<usize> {
@@ -226,11 +245,11 @@ impl RoundRobin {
 
 
 impl MultipathScheduler for RoundRobin {
-    fn get_best_path<'a>(&mut self, conn: &'a Connection) -> Option<(SocketAddr, SocketAddr)> {
-        // if let Some(p) = get_probing_path(conn) {
-        //     log::debug!("RR probe path: {} -> {}", p.0, p.1);
-        //     return Some(p);
-        // }
+    fn get_best_path<'a>(&mut self, conn: &'a mut Connection) -> Option<(SocketAddr, SocketAddr)> {
+        if let Some(p) = get_probing_path(conn) {
+            log::debug!("RR probe path: {} -> {}", p.0, p.1);
+            return Some((p.1, p.2));
+        }
 
         if !conn.paths.multipath() {
             return resolve_pid(conn, self.get_sp_fallback(conn));
@@ -247,6 +266,11 @@ impl MultipathScheduler for RoundRobin {
 
         resolve_pid(conn, scheduled_pid)
     }
+
+    fn pop_scheduling_decisions(&mut self) -> SchedulingDecisions {
+        self.decisions
+    }
+
 }
 
 fn resolve_pid<'a>(conn: &'a Connection, path_id: Option<usize>) -> Option<(SocketAddr, SocketAddr)> {
@@ -258,6 +282,7 @@ fn resolve_pid<'a>(conn: &'a Connection, path_id: Option<usize>) -> Option<(Sock
 /// The blest scheduler
 #[derive(Debug)]
 pub struct Blest {
+    decisions: SchedulingDecisions,
     /// correction factor (in percent)
     lambda_100: usize,
     lambda_100_min: usize,
@@ -278,6 +303,7 @@ impl Blest {
     ///
     pub fn new() -> Blest {
         Blest {
+            decisions: [0,0,0],
             lambda_100: 120,
             lambda_100_min: 100,
             lambda_100_max: 130,
@@ -313,15 +339,15 @@ impl Blest {
 
 impl MultipathScheduler for Blest {
     fn get_best_path<'a>(
-        &mut self, conn: &'a Connection,
+        &mut self, conn: &'a mut Connection,
     ) -> Option<(SocketAddr, SocketAddr)> {
         // if any paths require a probing packet, schedule one
         if let Some(p) = get_probing_path(conn) {
-            log::debug!("BLEST probe path: {} -> {}", p.0, p.1);
-            return Some(p);
+            log::debug!("BLEST probe path: {} -> {}", p.1, p.2);
+            return Some((p.1, p.2));
         }
 
-        let mut minrtt = MinRTT;
+        let mut minrtt = MinRTT::new();
 
         let (best_id, best_path) = minrtt._get_best_path(conn)?;
 
@@ -401,6 +427,10 @@ impl MultipathScheduler for Blest {
         // BLEST and MinRTT agree on the best path or we send on the slower path,
         // even though fastest path is not available
         Some((best_path.local_addr(), best_path.peer_addr()))
+    }
+
+    fn pop_scheduling_decisions(&mut self) -> SchedulingDecisions {
+        self.decisions
     }
 }
 
