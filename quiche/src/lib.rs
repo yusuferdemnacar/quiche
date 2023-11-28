@@ -3860,11 +3860,17 @@ impl Connection {
                                            * this time */
                     };
 
-                    if push_frame_to_pkt!(b, frames, frame, left) {
-                        pns.ack_elicited = false;
-                        // Disable bundling of ACKs from other paths for now.
-                        // Receiving an ACK resets the PTO count of a broken path.
-                        // wrote_ack_mp = true;
+                    // When a PING frame needs to be sent, avoid sending the ACK if
+                    // there is not enough cwnd available for both (note that PING
+                    // frames are always 1 byte, so we just need to check that the
+                    // ACK's length is lower than cwnd).
+                    if pns.ack_elicited || frame.wire_len() < cwnd_available {
+                        if push_frame_to_pkt!(b, frames, frame, left) {
+                            pns.ack_elicited = false;
+                            // Disable bundling of ACKs from other paths for now.
+                            // Receiving an ACK resets the PTO count of a broken path.
+                            // wrote_ack_mp = true;
+                        }
                     }
                 }
                 if wrote_ack_mp {
