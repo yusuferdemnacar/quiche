@@ -1,6 +1,7 @@
 //! # Multipath Schedulers
 //!
 use crate::PathStatus;
+use crate::SendInstructions;
 use crate::packet::Epoch;
 use crate::path::Path;
 use crate::Connection;
@@ -11,33 +12,44 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use std::time::Instant;
 
-/// Get all paths that require probing
-pub fn get_probing_paths(conn: &Connection) -> impl Iterator<Item = (SocketAddr, SocketAddr)> + '_ {
-    conn
-        .paths
-        .iter()
-        .filter(|(_, p)| p.active_dcid_seq.is_some())
-        .filter(|(_, p)| p.probing_required())
-        .filter(|(_, p)| p.recovery.cwnd_available() > 10) // PATH_CHALLENGE = 8 bytes
-        .map(|(_, p)| (p.local_addr(), p.peer_addr()))
-}
-
 /// Get a path that requires probing
-fn get_probing_path(conn: &Connection) -> Option<(usize, SocketAddr, SocketAddr)> {
+fn get_probing_path(conn: &Connection) -> Option<(usize, &Path)> {
     if conn.is_established() {
-        let mut probing = conn
+        conn
             .paths
             .iter()
             // .filter(|(_, p)| from.is_none() || Some(p.local_addr()) == from)
             // .filter(|(_, p)| to.is_none() || Some(p.peer_addr()) == to)
             .filter(|(_, p)| p.active_dcid_seq.is_some())
             .filter(|(_, p)| p.probing_required())
-            .map(|(pid, p)| (pid, p.local_addr(), p.peer_addr()));
-
-        return probing.next();
+            // .map(|(pid, p)| (pid, p.local_addr(), p.peer_addr()));
+            .next()
+    } else {
+        None
     }
+}
 
-    return None;
+/// Get a path that has outstanding ACKs.
+/// Attention: lost ACKs are only detected once conn::send_single has been run once
+/// Gotcha: entries are not removed from recv_pkt_need_ack when an ACK is generated. They are only
+/// removed once the sent ACK got acked. pns.ack_elicited is false if an ACK is already in-flight.
+fn get_path_with_queued_acks(conn: &Connection) -> Option<(usize, &Path)> {
+    if conn.is_established() {
+        conn
+            .paths
+            .iter()
+            .filter(|(_, p)| p.active_scid_seq.is_some())
+            .filter(|(_, p)| conn
+                .pkt_num_spaces
+                .spaces
+                .get(Epoch::Application, p.active_scid_seq.unwrap())
+                .map(|pns| pns.recv_pkt_need_ack.len() > 0 && pns.ack_elicited)
+                .unwrap_or(false)
+            )
+            .next()
+    } else {
+        None
+    }
 }
 
 /// Requests an ACK-elicitig packet on the frist path that has not sent
@@ -55,17 +67,17 @@ pub fn probe_idle_paths(conn: &mut Connection) -> Option<(usize, SocketAddr, Soc
         .nth(0)
         .map(|(pid, _)| pid);
 
-        if let Some(pid) = idle_pid {
-            let p = conn.paths.get_mut(pid).unwrap();
-            let addrs = (p.local_addr(), p.peer_addr());
-            let cwnd_av = p.recovery.cwnd_available();
-            if cwnd_av > 0 && p.recovery.pto_count == 0 {
-                info!("MinRTT ping idle path {} with cwnd_av={}, pto={}", pid, p.recovery.cwnd_available(), p.recovery.pto_count);
-                conn.send_ack_eliciting_on_path(addrs.0, addrs.1).unwrap();
-                return Some((pid, addrs.0, addrs.1));
-            }
+    if let Some(pid) = idle_pid {
+        let p = conn.paths.get_mut(pid).unwrap();
+        let addrs = (p.local_addr(), p.peer_addr());
+        let cwnd_av = p.recovery.cwnd_available();
+        if cwnd_av > 0 && p.recovery.pto_count == 0 {
+            info!("MinRTT ping idle path {} with cwnd_av={}, pto={}", pid, p.recovery.cwnd_available(), p.recovery.pto_count);
+            conn.send_ack_eliciting_on_path(addrs.0, addrs.1).unwrap();
+            return Some((pid, addrs.0, addrs.1));
         }
-        None
+    }
+    None
 }
 
 /// 3 = max paths
@@ -76,8 +88,7 @@ pub trait MultipathScheduler: Debug {
     ///
     fn get_best_path<'a>(
         &mut self, conn: &'a mut Connection,
-    ) -> Option<(SocketAddr, SocketAddr)>;
-
+    ) -> Option<(SocketAddr, SocketAddr, SendInstructions)>;
 
     /// Returns the number of times each path was proposed for sending between
     /// each call of this function
@@ -87,7 +98,7 @@ pub trait MultipathScheduler: Debug {
     fn send(
         &mut self, conn: &mut Connection, out: &mut [u8],
     ) -> Result<(usize, SendInfo)> {
-        let (from, to) = match self.get_best_path(conn) {
+        let (from, to, _) = match self.get_best_path(conn) {
             Some(path) => path,
             None => return Err(crate::Error::Done),
         };
@@ -109,9 +120,7 @@ impl MinRTT {
     }
     /// Internal get_best_path method,
     /// Taken from [`Connection::get_send_path_id()`]
-    fn _get_best_path<'a>(
-        &mut self, conn: &'a Connection,
-    ) -> Option<(usize, &'a Path)> {
+    fn _get_best_path<'a>(&mut self, conn: &'a Connection) -> Option<(usize, &'a Path)> {
         // TODO: penalize slow subflows, by halving congestion window
 
         let mut consider_standby = false;
@@ -139,12 +148,6 @@ impl MinRTT {
                 // Lowest-latency first.
                 .min_by_key(|(_, p)| p.recovery.rtt())
             {
-                log::trace!(
-                    "minRTT best path: {}, {} -> {}",
-                    p.0,
-                    p.1.local_addr(),
-                    p.1.peer_addr()
-                );
                 return Some(p);
             }
             if consider_standby || !conn.paths.consider_standby_paths() {
@@ -159,23 +162,59 @@ impl MinRTT {
 impl MultipathScheduler for MinRTT {
     fn get_best_path<'a>(
         &mut self, conn: &'a mut Connection,
-    ) -> Option<(SocketAddr, SocketAddr)> {
-        if let Some(p) = get_probing_path(conn) {
-            log::debug!("MinRTT probe path {}", p.0);
-            self.decisions[p.0] += 1;
-            return Some((p.1, p.2));
+    ) -> Option<(SocketAddr, SocketAddr, SendInstructions)> {
+        if let Some((pid, p)) = get_probing_path(conn) {
+            log::debug!("MinRTT: probe path {}", pid);
+            self.decisions[pid] += 1;
+            // Possibly sends stream data along with PATH_RESPONSE
+            return Some((p.local_addr(), p.peer_addr(), SendInstructions::all()));
         }
 
         if let Some(p) = probe_idle_paths(conn) {
+            log::debug!("MinRTT: ping idle path {}", p.0);
             self.decisions[p.0] += 1;
-            return Some((p.1, p.2));
+            return Some((p.1, p.2, SendInstructions::all()));
         }
 
-        self._get_best_path(conn)
-            .map(|(pid, p)| {
-                self.decisions[pid] += 1;
-                (p.local_addr(), p.peer_addr())
-            })
+        let best_path = self._get_best_path(conn);
+        let acks_path = get_path_with_queued_acks(conn);
+
+        let (pid, path, instr) = match (best_path, acks_path) {
+            (Some((best_pid, _)), Some((acks_pid, p))) => {
+                if best_pid == acks_pid {
+                    (acks_pid, Some(p), SendInstructions::all())
+                } else {
+                    (acks_pid, Some(p), SendInstructions::only_acks())
+                }
+            },
+
+            (Some((pid, p)), None) => {
+                (pid, Some(p), SendInstructions::all())
+            },
+
+            (None, Some((pid, p))) => {
+                (pid, Some(p), SendInstructions::only_acks())
+            },
+
+            _ => (0, None, SendInstructions::all()),
+        };
+
+        if path.is_some() {
+            self.decisions[pid] += 1;
+        }
+
+        if log_enabled!(log::Level::Debug) {
+            let best_pid = best_path.map(|(pid, _)| pid);
+            let acks_pid = acks_path.map(|(pid, _)| pid);
+            let decision = if path.is_some() {
+                format!("{} {:?}", pid, instr)
+            } else {
+                "None".to_string()
+            };
+            log::debug!("MinRTT: best={:?} acks={:?} -> {}", best_pid, acks_pid, decision);
+        }
+
+        path.map(|p| (p.local_addr(), p.peer_addr(), instr))
     }
 
     fn pop_scheduling_decisions(&mut self) -> SchedulingDecisions {
@@ -281,10 +320,10 @@ impl RoundRobin {
 
 
 impl MultipathScheduler for RoundRobin {
-    fn get_best_path<'a>(&mut self, conn: &'a mut Connection) -> Option<(SocketAddr, SocketAddr)> {
-        if let Some(p) = get_probing_path(conn) {
-            log::debug!("RR probe path: {} -> {}", p.0, p.1);
-            return Some((p.1, p.2));
+    fn get_best_path<'a>(&mut self, conn: &'a mut Connection) -> Option<(SocketAddr, SocketAddr, SendInstructions)> {
+        if let Some((pid, p)) = get_probing_path(conn) {
+            log::debug!("RR probe path {}", pid);
+            return Some((p.local_addr(), p.peer_addr(), SendInstructions::all()));
         }
 
         if !conn.paths.multipath() {
@@ -309,10 +348,10 @@ impl MultipathScheduler for RoundRobin {
 
 }
 
-fn resolve_pid<'a>(conn: &'a Connection, path_id: Option<usize>) -> Option<(SocketAddr, SocketAddr)> {
+fn resolve_pid<'a>(conn: &'a Connection, path_id: Option<usize>) -> Option<(SocketAddr, SocketAddr, SendInstructions)> {
     let path_id = path_id?;
     let path = conn.paths.get(path_id).ok()?;
-    Some((path.local_addr(), path.peer_addr()))
+    Some((path.local_addr(), path.peer_addr(), SendInstructions::all()))
 }
 
 /// The blest scheduler
@@ -376,11 +415,11 @@ impl Blest {
 impl MultipathScheduler for Blest {
     fn get_best_path<'a>(
         &mut self, conn: &'a mut Connection,
-    ) -> Option<(SocketAddr, SocketAddr)> {
+    ) -> Option<(SocketAddr, SocketAddr, SendInstructions)> {
         // if any paths require a probing packet, schedule one
-        if let Some(p) = get_probing_path(conn) {
-            log::debug!("BLEST probe path: {} -> {}", p.1, p.2);
-            return Some((p.1, p.2));
+        if let Some((pid, p)) = get_probing_path(conn) {
+            log::debug!("BLEST probe path {}", pid);
+            return Some((p.local_addr(), p.peer_addr(), SendInstructions::all()));
         }
 
         let mut minrtt = MinRTT::new();
@@ -462,7 +501,7 @@ impl MultipathScheduler for Blest {
 
         // BLEST and MinRTT agree on the best path or we send on the slower path,
         // even though fastest path is not available
-        Some((best_path.local_addr(), best_path.peer_addr()))
+        Some((best_path.local_addr(), best_path.peer_addr(), SendInstructions::all()))
     }
 
     fn pop_scheduling_decisions(&mut self) -> SchedulingDecisions {
