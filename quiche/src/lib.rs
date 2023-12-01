@@ -1743,6 +1743,53 @@ impl Default for QlogInfo {
     }
 }
 
+/// Informs the packet assembly method about which frames to include in a packet.
+/// Does not control sending of PATH_RESPONSE, PATH_CHALLENGE, PING, and PADDING frames.
+#[derive(Copy, Clone, Default)]
+pub struct SendInstructions {
+    control: bool,
+    acks: bool,
+    streams: bool,
+    datagrams: bool,
+}
+
+impl std::fmt::Debug for SendInstructions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SendInstructions {{ ")?;
+        if self.acks && self.control && self.streams && self.datagrams {
+            write!(f, "all ")?;
+        } else if self.acks && !self.control && !self.streams && !self.datagrams {
+            write!(f, "acks ")?;
+        } else {
+            if !self.control {
+                write!(f, "!control ")?;
+            }
+            if !self.acks {
+                write!(f, "!acks ")?;
+            }
+            if !self.streams {
+                write!(f, "!streams ")?;
+            }
+            if !self.datagrams {
+                write!(f, "!datagrams ")?;
+            }
+        }
+        write!(f, "}}")
+    }
+}
+
+impl SendInstructions {
+    /// Allow all frames.
+    pub fn all() -> SendInstructions {
+        SendInstructions { control: true, acks: true, streams: true, datagrams: true }
+    }
+
+    /// Only allow the sending of ACKs.
+    pub fn only_acks() -> SendInstructions {
+        SendInstructions { acks: true, ..Default::default() }
+    }
+}
+
 impl Connection {
     fn new(
         scid: &ConnectionId, odcid: Option<&ConnectionId>, local: SocketAddr,
@@ -3368,6 +3415,14 @@ impl Connection {
         &mut self, out: &mut [u8], from: Option<SocketAddr>,
         to: Option<SocketAddr>,
     ) -> Result<(usize, SendInfo)> {
+        self.send_on_path_with_instructions(out, from, to, None)
+    }
+
+    /// Like send_on_path but with instructions.
+    pub fn send_on_path_with_instructions(
+        &mut self, out: &mut [u8], from: Option<SocketAddr>,
+        to: Option<SocketAddr>, instructions: Option<SendInstructions>,
+    ) -> Result<(usize, SendInfo)> {
         if out.is_empty() {
             return Err(Error::BufferTooShort);
         }
@@ -3423,11 +3478,12 @@ impl Connection {
 
         // Generate coalesced packets.
         while left > 0 {
-            let (ty, written) = match self.send_single(
+            let (ty, written) = match self.send_single_with_instructions(
                 &mut out[done..done + left],
                 send_pid,
                 has_initial,
                 now,
+                instructions,
             ) {
                 Ok(v) => v,
 
@@ -3496,6 +3552,13 @@ impl Connection {
     fn send_single(
         &mut self, out: &mut [u8], send_pid: usize, has_initial: bool,
         now: time::Instant,
+    ) -> Result<(packet::Type, usize)> {
+        self.send_single_with_instructions(out, send_pid, has_initial, now, None)
+    }
+
+    fn send_single_with_instructions(
+        &mut self, out: &mut [u8], send_pid: usize, has_initial: bool,
+        now: time::Instant, instructions: Option<SendInstructions>,
     ) -> Result<(packet::Type, usize)> {
         if out.is_empty() {
             return Err(Error::BufferTooShort);
@@ -3787,6 +3850,12 @@ impl Connection {
 
         let left_before_packing_ack_frame = left;
 
+        // Unwrap send instructions if applicable
+        let send_control_frames = instructions.as_ref().map_or(true, |i| i.control);
+        let send_ack_frames = instructions.as_ref().map_or(true, |i| i.acks);
+        let send_datagram_frames = instructions.as_ref().map_or(true, |i| i.datagrams);
+        let send_stream_frames = instructions.as_ref().map_or(true, |i| i.streams);
+
         // Create ACK frame.
         //
         // When we need to explicitly elicit an ACK via PING later, go ahead and
@@ -3801,7 +3870,8 @@ impl Connection {
                     self.local_error
                         .as_ref()
                         .map_or(false, |le| le.is_app))) &&
-            path.active()
+            path.active() &&
+            send_ack_frames
         {
             let ack_delay = pkt_space.largest_rx_pkt_time.elapsed();
 
@@ -3832,7 +3902,8 @@ impl Connection {
         // Create ACK_MP frames if needed.
         if multiple_application_data_pkt_num_spaces &&
             !is_closing &&
-            path.active()
+            path.active() &&
+            send_ack_frames
         {
             // We first check if we should bundle the ACK_MP belonging to our
             // path. We only bundle additional ACK_MP from other paths if we
@@ -3980,7 +4051,7 @@ impl Connection {
             }
         }
 
-        if pkt_type == packet::Type::Short && !is_closing {
+        if pkt_type == packet::Type::Short && !is_closing && send_control_frames {
             // Create NEW_CONNECTION_ID frames as needed.
             while let Some(seq_num) = self.ids.next_advertise_new_scid_seq() {
                 let frame = self.ids.get_new_connection_id_frame_for(seq_num)?;
@@ -3996,7 +4067,7 @@ impl Connection {
             }
         }
 
-        if pkt_type == packet::Type::Short && !is_closing && path.active() {
+        if pkt_type == packet::Type::Short && !is_closing && path.active() && send_control_frames {
             // Create HANDSHAKE_DONE frame.
             // self.should_send_handshake_done() but without the need to borrow
             if self.handshake_completed &&
@@ -4268,7 +4339,7 @@ impl Connection {
 
         // Create CONNECTION_CLOSE frame. Try to send this only on the active
         // path, unless it is the last one available.
-        if path.active() || n_paths == 1 {
+        if path.active() || n_paths == 1 && send_control_frames {
             if let Some(conn_err) = self.local_error.as_ref() {
                 if conn_err.is_app {
                     // Create ApplicationClose frame.
@@ -4310,7 +4381,8 @@ impl Connection {
         if crypto_space.crypto_stream.is_flushable() &&
             left > frame::MAX_CRYPTO_OVERHEAD &&
             !is_closing &&
-            path.active()
+            path.active() &&
+            send_control_frames // classification correct?
         {
             let crypto_off = crypto_space.crypto_stream.send.off_front();
 
@@ -4393,7 +4465,8 @@ impl Connection {
             left > frame::MAX_DGRAM_OVERHEAD &&
             !is_closing &&
             path.active() &&
-            do_dgram
+            do_dgram &&
+            send_datagram_frames
         {
             if let Some(max_dgram_payload) = max_dgram_len {
                 while let Some(len) = self.dgram_send_queue.peek_front_len() {
@@ -4472,7 +4545,8 @@ impl Connection {
             !is_closing &&
             path.active() &&
             !dgram_emitted &&
-            (consider_standby_paths || !path.is_standby())
+            (consider_standby_paths || !path.is_standby()) &&
+            send_stream_frames
         {
             while let Some(stream_id) = self.streams.peek_flushable() {
                 let stream = match self.streams.get_mut(stream_id) {
