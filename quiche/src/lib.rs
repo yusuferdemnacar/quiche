@@ -6919,6 +6919,40 @@ impl Connection {
         self.is_server
     }
 
+    /// Returns the maximum duration over all paths since the last ACK-eliciting packet
+    /// has been sent. Can be used in conjunction with `probe_idle_paths()`.
+    pub fn max_idle_duration(&self) -> Option<time::Duration> {
+        self.paths.iter()
+            .filter_map(|(_, p)| p.recovery.last_sent_of_ack_eliciting_pkt())
+            .map(|last_sent| last_sent.elapsed())
+            .max()
+    }
+
+    /// Schedule an ACK-eliciting frame on paths that have not sent an ACK-eliciting packet in
+    /// the last `threshold` time if some cwnd space is available and the PTO count is 0.
+    pub fn probe_idle_paths(&mut self, threshold: time::Duration) -> Result<()> {
+        let idle: Vec<_> = self.paths.iter()
+            .filter(move |(_, p)| {
+                p.recovery
+                    .last_sent_of_ack_eliciting_pkt()
+                    .map(|s| threshold.saturating_sub(s.elapsed()) == time::Duration::ZERO)
+                    .unwrap_or(false)
+            })
+            .map(|(pid, _)| pid)
+            .collect();
+
+        for pid in idle {
+            let p = self.paths.get_mut(pid)?;
+            if p.recovery.cwnd_available() > 0 && p.recovery.pto_count == 0 {
+                let local_addr = p.local_addr();
+                let peer_addr = p.peer_addr();
+                self.send_ack_eliciting_on_path(local_addr, peer_addr)?;
+            }
+        }
+
+        Ok(())
+    }
+
     fn encode_transport_params(&mut self) -> Result<()> {
         let mut raw_params = [0; 128];
 
