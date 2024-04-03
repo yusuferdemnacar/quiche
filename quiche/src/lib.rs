@@ -6920,9 +6920,13 @@ impl Connection {
     }
 
     /// Returns the maximum duration over all paths since the last ACK-eliciting packet
-    /// has been sent. Can be used in conjunction with `probe_idle_paths()`.
+    /// has been sent. Does not consider paths on which an ACK-eliciting packet is
+    /// queued. Can be used in conjunction with `probe_idle_paths()`.
     pub fn max_idle_duration(&self) -> Option<time::Duration> {
         self.paths.iter()
+            .filter(|(_, p)| p.usable())
+            .filter(|(_, p)| !p.needs_ack_eliciting)
+            .filter(|(_, p)| p.recovery.pto_count == 0)
             .filter_map(|(_, p)| p.recovery.last_sent_of_ack_eliciting_pkt())
             .map(|last_sent| last_sent.elapsed())
             .max()
@@ -6932,6 +6936,9 @@ impl Connection {
     /// the last `threshold` time if some cwnd space is available and the PTO count is 0.
     pub fn probe_idle_paths(&mut self, threshold: time::Duration) -> Result<()> {
         let idle: Vec<_> = self.paths.iter()
+            .filter(|(_, p)| p.usable())
+            .filter(|(_, p)| !p.needs_ack_eliciting)
+            .filter(|(_, p)| p.recovery.pto_count == 0)
             .filter(move |(_, p)| {
                 p.recovery
                     .last_sent_of_ack_eliciting_pkt()
@@ -6947,6 +6954,7 @@ impl Connection {
                 let local_addr = p.local_addr();
                 let peer_addr = p.peer_addr();
                 self.send_ack_eliciting_on_path(local_addr, peer_addr)?;
+                trace!("Schedule ACK eliciting on {}->{}", local_addr, peer_addr);
             }
         }
 
