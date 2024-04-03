@@ -72,7 +72,7 @@ pub fn probe_idle_paths(conn: &mut Connection) -> Option<(usize, SocketAddr, Soc
         let addrs = (p.local_addr(), p.peer_addr());
         let cwnd_av = p.recovery.cwnd_available();
         if cwnd_av > 0 && p.recovery.pto_count == 0 {
-            info!("MinRTT ping idle path {} with cwnd_av={}, pto={}", pid, p.recovery.cwnd_available(), p.recovery.pto_count);
+            debug!("MinRTT ping idle path {} with cwnd_av={}, pto={}", pid, p.recovery.cwnd_available(), p.recovery.pto_count);
             conn.send_ack_eliciting_on_path(addrs.0, addrs.1).unwrap();
             return Some((pid, addrs.0, addrs.1));
         }
@@ -121,8 +121,6 @@ impl MinRTT {
     /// Internal get_best_path method,
     /// Taken from [`Connection::get_send_path_id()`]
     fn _get_best_path<'a>(&mut self, conn: &'a Connection) -> Option<(usize, &'a Path)> {
-        // TODO: penalize slow subflows, by halving congestion window
-
         let mut consider_standby = false;
         loop {
             if let Some(p) = conn
@@ -171,7 +169,6 @@ impl MultipathScheduler for MinRTT {
         }
 
         if let Some(p) = probe_idle_paths(conn) {
-            log::debug!("MinRTT: ping idle path {}", p.0);
             self.decisions[p.0] += 1;
             return Some((p.1, p.2, SendInstructions::all()));
         }
@@ -211,7 +208,7 @@ impl MultipathScheduler for MinRTT {
             } else {
                 "None".to_string()
             };
-            log::debug!("MinRTT: best={:?} acks={:?} -> {}", best_pid, acks_pid, decision);
+            log::debug!("MinRTT: select P{} (best={:?} acks={:?})", decision, best_pid, acks_pid);
         }
 
         path.map(|p| (p.local_addr(), p.peer_addr(), instr))
@@ -248,10 +245,11 @@ impl RoundRobin {
                 .paths
                 .iter()
                 .filter(|(path_id, p)| {
-                    trace!("RR({}, {}): path {} status={:?} active={} ({:?} {:?} {}) cwnd={}/{} pto_count={}",
+                    trace!("RR({}, {}): P{} status={:?} active={} ({:?} {:?} {}) cwnd={}/{} pto_count={}",
                         consider_unavailable, consider_full_cwnd,
                         path_id, p.status(),
-                        p.active(), "?", "?", p.active_dcid_seq.is_some(),
+                        p.active(),
+                        "?", "?", p.active_dcid_seq.is_some(),
                         p.recovery.cwnd_available(), p.recovery.cwnd(), p.recovery.pto_count);
 
                     if !consider_unavailable && p.status() != PathStatus::Available {
@@ -271,7 +269,7 @@ impl RoundRobin {
         let (path_id, path) =
             av_paths.iter().find(|(path_id, _)| *path_id > self.prev_path).unwrap_or(&av_paths[0]);
         self.prev_path = *path_id;
-        trace!("RR: for stream: {} ({} av_paths), {} -> {}", path_id, av_paths.len(), path.local_addr(), path.peer_addr());
+        trace!("RR: select P{} ({} av_paths), {} -> {}", path_id, av_paths.len(), path.local_addr(), path.peer_addr());
         return Some(*path_id);
     }
 
@@ -302,7 +300,7 @@ impl RoundRobin {
                 return Some(pid);
             }
         }
-        trace!("RR: not scheduling path for ACKs");
+        // trace!("RR: not scheduling path for ACKs");
         None
     }
 

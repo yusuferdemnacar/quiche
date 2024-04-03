@@ -3549,6 +3549,7 @@ impl Connection {
         Ok((done, info))
     }
 
+    #[allow(dead_code)]
     fn send_single(
         &mut self, out: &mut [u8], send_pid: usize, has_initial: bool,
         now: time::Instant,
