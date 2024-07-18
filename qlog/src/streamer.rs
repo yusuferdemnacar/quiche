@@ -50,7 +50,6 @@ pub enum StreamerState {
     Finished,
 }
 
-
 pub struct QlogStreamer {
     start_time: std::time::Instant,
     writer: Option<Box<dyn std::io::Write + Send + Sync>>,
@@ -165,7 +164,6 @@ impl QlogStreamer {
         }
 
         self.state = StreamerState::Finished;
-
 
         // Drop channel sender to wake up receiver with error which terminates the thread.
         self.ch_sender = None;
@@ -302,6 +300,12 @@ impl QlogStreamer {
 
     pub fn start_time(&self) -> std::time::Instant {
         self.start_time
+    }
+}
+
+impl Drop for QlogStreamer {
+    fn drop(&mut self) {
+        let _ = self.finish_log();
     }
 }
 
