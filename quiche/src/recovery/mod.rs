@@ -667,7 +667,7 @@ impl Recovery {
 
         if self.pto_count == 1 {
             let (packets, bytes) = self.mark_all_inflight_for_retransmission();
-            info!("Retransmit {} packets / {} bytes", packets, bytes);
+            info!("Retransmit {} packets / {} bytes due to PTO", packets, bytes);
         }
 
         self.loss_probes[epoch] =

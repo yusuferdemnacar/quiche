@@ -1761,7 +1761,7 @@ pub struct SendInstructions {
 
 impl std::fmt::Debug for SendInstructions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SendInstructions {{ ")?;
+        write!(f, "SI {{ ")?;
         if self.acks && self.control && self.streams && self.datagrams {
             write!(f, "all ")?;
         } else if self.acks && !self.control && !self.streams && !self.datagrams {
