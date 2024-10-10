@@ -193,6 +193,8 @@ pub struct Recovery {
 
     /// Option for constant CCA
     constant_cwnd: Option<usize>,
+
+    ledbat_state: ledbat::State,
 }
 
 pub struct RecoveryConfig {
@@ -324,6 +326,8 @@ impl Recovery {
             outstanding_non_ack_eliciting: 0,
 
             constant_cwnd: recovery_config.constant_cwnd,
+
+            ledbat_state: ledbat::State::default(),
         }
     }
 
@@ -1278,6 +1282,8 @@ pub enum CongestionControlAlgorithm {
     BBR      = 2,
     /// Constant congestion control algorithm. `constant` in string form.
     Constant = 3,
+    /// LEDBAT (Low Extra Delay Background Transport)
+    LEDBAT   = 4,
 }
 
 impl FromStr for CongestionControlAlgorithm {
@@ -1292,6 +1298,7 @@ impl FromStr for CongestionControlAlgorithm {
             "cubic" => Ok(CongestionControlAlgorithm::CUBIC),
             "bbr" => Ok(CongestionControlAlgorithm::BBR),
             "constant" => Ok(CongestionControlAlgorithm::Constant),
+            "ledbat" => Ok(CongestionControlAlgorithm::LEDBAT),
 
             _ => Err(crate::Error::CongestionControl),
         }
@@ -1305,6 +1312,7 @@ impl fmt::Display for CongestionControlAlgorithm {
             CongestionControlAlgorithm::CUBIC => write!(f, "CUBIC"),
             CongestionControlAlgorithm::BBR => write!(f, "BBR"),
             CongestionControlAlgorithm::Constant => write!(f, "Constant"),
+            CongestionControlAlgorithm::LEDBAT => write!(f, "LEDBAT"),
         }
     }
 }
@@ -1350,6 +1358,7 @@ impl From<CongestionControlAlgorithm> for &'static CongestionControlOps {
             CongestionControlAlgorithm::CUBIC => &cubic::CUBIC,
             CongestionControlAlgorithm::BBR => &bbr::BBR,
             CongestionControlAlgorithm::Constant => &constant::CONSTANT,
+            CongestionControlAlgorithm::LEDBAT => &ledbat::LEDBAT,
         }
     }
 }
@@ -2415,3 +2424,4 @@ mod pacer;
 mod prr;
 mod reno;
 mod constant;
+mod ledbat;

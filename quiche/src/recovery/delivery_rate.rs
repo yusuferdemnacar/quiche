@@ -133,8 +133,10 @@ impl Rate {
                 .send_elapsed
                 .max(self.rate_sample.ack_elapsed);
 
+            // Changed from minux operator to saturing_sub. Otherwise
+            // "attempt to subtract with overflow" if using Ledbat in multipath mode.
             self.rate_sample.delivered =
-                self.delivered - self.rate_sample.prior_delivered;
+                self.delivered.saturating_sub(self.rate_sample.prior_delivered);
             self.rate_sample.interval = interval;
 
             if interval < min_rtt {
