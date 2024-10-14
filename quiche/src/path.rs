@@ -279,6 +279,11 @@ pub struct Path {
 
     /// The expected sequence number of the PATH_STATUS to be received.
     expected_path_status_seq_num: u64,
+
+    // One-way Delay Extension (OWD)
+    pub owd_peer_reports: Option<Vec<u64>>,
+
+    owd_phase_shift: Option<time::Duration>,
 }
 
 impl Path {
@@ -326,6 +331,8 @@ impl Path {
             migrating: false,
             needs_ack_eliciting: false,
             expected_path_status_seq_num: 0,
+            owd_peer_reports: None,
+            owd_phase_shift: None,
         }
     }
 
@@ -648,6 +655,21 @@ impl Path {
             stream_retrans_bytes: self.stream_retrans_bytes,
             pmtu: self.recovery.max_datagram_size(),
             delivery_rate: self.recovery.delivery_rate(),
+        }
+    }
+
+    // Store ts_sent from OWD frames to later return OWD reports to our peer
+    pub fn record_owd(&mut self, local_ts: u64, ts_sent: u64) {
+        // let d = Duration::fromts_sent
+        let ts_sent = time::Duration::from_micros(ts_sent);
+        if self.owd_phase_shift.is_none() {
+            self.owd_phase_shift = Some(ts_sent);
+        }
+        let remote_ts = ts_sent.saturating_sub(self.owd_phase_shift.unwrap());
+        let owd = local_ts - remote_ts.as_micros() as u64;
+        match self.owd_peer_reports.as_mut() {
+            Some(reports) => reports.push(owd),
+            None => self.owd_peer_reports = Some(vec!(owd)),
         }
     }
 }

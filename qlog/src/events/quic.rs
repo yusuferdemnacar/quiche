@@ -524,6 +524,12 @@ pub enum QuicFrame {
         status: u64,
     },
 
+    OWD {
+        space_identifier: u64,
+        ts_sent: u64,
+        owd_report: Vec<u64>,
+    },
+
     Unknown {
         raw_frame_type: u64,
         frame_type_value: Option<u64>,

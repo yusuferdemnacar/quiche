@@ -194,6 +194,7 @@ pub struct Recovery {
     /// Option for constant CCA
     constant_cwnd: Option<usize>,
 
+    /// Option for LEDBAT CCA
     ledbat_state: ledbat::State,
 }
 
@@ -844,6 +845,15 @@ impl Recovery {
                     srtt.mul_f64(7.0 / 8.0) + adjusted_rtt.mul_f64(1.0 / 8.0),
                 );
             },
+        }
+    }
+
+    /// Called when an OWD frame was received at the current local time `now`
+    /// with the `ts_sent`.
+    pub fn owd_update(&mut self, owd_report: Vec<u64>) {
+        match self.ledbat_state.owd_report {
+            Some(ref mut report) => report.extend_from_slice(&owd_report[..]),
+            None => self.ledbat_state.owd_report = Some(owd_report),
         }
     }
 

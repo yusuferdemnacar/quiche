@@ -1277,6 +1277,13 @@ impl Config {
             Err(e) => Err(e)
         }
     }
+
+    /// Configure whether to send and receive Timestamp frames.
+    ///
+    /// By default, timestamps are disabled.
+    pub fn enable_owd(&mut self) {
+        self.local_transport_params.enable_owd = Some(1);
+    }
 }
 
 /// A QUIC connection.
@@ -1481,6 +1488,9 @@ pub struct Connection {
 
     /// Structure used when coping with abandoned paths in multipath.
     dcid_seq_to_abandon: VecDeque<u64>,
+
+    // The Instant at the creation of this connection. Used for OWD frames.
+    created_at: std::time::Instant,
 }
 
 /// Creates a new server-side connection.
@@ -1977,6 +1987,8 @@ impl Connection {
             newly_acked: Vec::new(),
 
             dcid_seq_to_abandon: VecDeque::new(),
+
+            created_at: time::Instant::now(),
         };
 
         // Don't support multipath with zero-length CIDs.
@@ -3713,6 +3725,9 @@ impl Connection {
             }
         }
 
+
+        let owd_ts_sent = self.owd_local_ts();
+
         let consider_standby_paths = self.paths.consider_standby_paths();
         let is_app_limited = self.delivery_rate_check_if_app_limited(send_pid);
         let n_paths = self.paths.len();
@@ -3857,6 +3872,8 @@ impl Connection {
         let cwnd_available =
             path.recovery.cwnd_available().saturating_sub(overhead);
 
+        let mut ack_written = false;
+
         let left_before_packing_ack_frame = left;
 
         // Unwrap send instructions if applicable
@@ -3904,6 +3921,7 @@ impl Connection {
                 // available cwnd.
                 if push_frame_to_pkt!(b, frames, frame, left) {
                     pkt_space.ack_elicited = false;
+                    ack_written = true;
                 }
             }
         }
@@ -3950,6 +3968,7 @@ impl Connection {
                             // Disable bundling of ACKs from other paths for now.
                             // Receiving an ACK resets the PTO count of a broken path.
                             // wrote_ack_mp = true;
+                            ack_written = true;
                         }
                     }
                 }
@@ -4010,6 +4029,51 @@ impl Connection {
                     }
                 }
             }
+        }
+
+        // Try to add a Timestamp frame along with an (MP)ACK frame
+        if ack_written &&
+            self.local_transport_params.enable_owd.is_some() &&
+            self.peer_transport_params.enable_owd.is_some() &&
+            pkt_type == Type::Short {
+                let mut owd_written = false;
+
+                for space_id in self
+                    .pkt_num_spaces
+                    .spaces
+                    .application_data_space_ids()
+                    .collect::<Vec<u64>>()
+                {
+                    // If the SCID is no more present, do not raise an error.
+                    let pns_path_id = self
+                        .ids
+                        .get_scid(space_id)
+                        .ok()
+                        .and_then(|e| e.path_id);
+
+                    if let Some(path_id) = pns_path_id {
+                        let path = self.paths.get_mut(path_id)?;
+                        if path.owd_peer_reports.is_none() {
+                            continue;
+                        }
+                        let reports = path.owd_peer_reports.take().unwrap();
+                        let frame = frame::Frame::OWD {
+                            space_identifier: path_id as u64,
+                            ts_sent: owd_ts_sent,
+                            owd_report: reports,
+                        };
+                        push_frame_to_pkt!(b, frames, frame, left);
+                        owd_written = true;
+                    }
+                }
+                if !owd_written {
+                    let frame = frame::Frame::OWD {
+                        space_identifier: send_pid as u64,
+                        ts_sent: owd_ts_sent,
+                        owd_report: vec!(), // TODO: replace with Option to avoid alloc
+                    };
+                    push_frame_to_pkt!(b, frames, frame, left);
+                }
         }
 
         let path = self.paths.get_mut(send_pid)?;
@@ -4851,16 +4915,6 @@ impl Connection {
             &self.trace_id,
         );
 
-        qlog_with_type!(QLOG_METRICS, self.qlog, q, {
-            for ev_data in path.recovery.maybe_qlog().into_iter() {
-                if multipath_enabled {
-                    q.add_event_data_with_instant_and_path(ev_data, now, send_pid).ok();
-                } else {
-                    q.add_event_data_with_instant(ev_data, now).ok();
-                }
-            }
-        });
-
         // Record sent packet size if we probe the path.
         if let Some(data) = challenge_data {
             path.add_challenge_sent(data, written, now);
@@ -4874,6 +4928,16 @@ impl Connection {
         if self.dgram_send_queue.byte_size() > path.recovery.cwnd_available() {
             path.recovery.update_app_limited(false);
         }
+
+        qlog_with_type!(QLOG_METRICS, self.qlog, q, {
+            for ev_data in path.recovery.maybe_qlog().into_iter() {
+                if multipath_enabled {
+                    q.add_event_data_with_instant_and_path(ev_data, now, send_pid).ok();
+                } else {
+                    q.add_event_data_with_instant(ev_data, now).ok();
+                }
+            }
+        });
 
         path.max_send_bytes = path.max_send_bytes.saturating_sub(written);
 
@@ -7034,6 +7098,8 @@ impl Connection {
             }
         }
 
+        // Validate enable_owd: always valid
+
         self.process_peer_transport_params(peer_params)?;
 
         self.parsed_peer_transport_params = true;
@@ -7932,6 +7998,27 @@ impl Connection {
                     .ok_or(Error::InvalidFrame)?;
                 self.paths.on_path_status_received(pid, seq_num, status);
             },
+
+            frame::Frame::OWD { space_identifier, ts_sent, owd_report  } => {
+                // TODO Generate sample iff
+                // - the largest acknowledged packet number is newly acknowledged, and
+                // - at least one of the newly acknowledged packets was ack-eliciting.
+                //
+                // latest_1wd = timestamp - send_time_of_largest_acked - phase_shift
+                // phase_shift = timestamp - send_time_of_largest_acked - latest_rtt/2
+
+
+                if self.local_transport_params.enable_owd.is_none() {
+                    return Err(Error::InvalidFrame);
+                }
+
+                let local_ts = self.owd_local_ts();
+                let path_id = self.ids.get_scid(space_identifier)?
+                                        .path_id.ok_or(Error::InvalidState)?;
+                let path = self.paths.get_mut(path_id)?;
+                path.record_owd(local_ts, ts_sent);
+                path.recovery.owd_update(owd_report);
+            },
         };
 
         #[cfg(feature = "qlog")]
@@ -8371,6 +8458,11 @@ impl Connection {
     fn use_path_pkt_num_space(&self, epoch: packet::Epoch) -> bool {
         self.is_multipath_enabled() && epoch == packet::Epoch::Application
     }
+
+    #[inline]
+    fn owd_local_ts(&self) -> u64 {
+        self.created_at.elapsed().as_micros() as u64
+    }
 }
 
 /// Maps an `Error` to `Error::Done`, or itself.
@@ -8664,6 +8756,7 @@ struct TransportParams {
     pub retry_source_connection_id: Option<ConnectionId<'static>>,
     pub max_datagram_frame_size: Option<u64>,
     pub enable_multipath: Option<u64>,
+    pub enable_owd: Option<u64>,
 }
 
 impl Default for TransportParams {
@@ -8687,6 +8780,7 @@ impl Default for TransportParams {
             retry_source_connection_id: None,
             max_datagram_frame_size: None,
             enable_multipath: None,
+            enable_owd: None,
         }
     }
 }
@@ -8839,6 +8933,10 @@ impl TransportParams {
 
                 0x0f739bbc1b666d04 => {
                     tp.enable_multipath = Some(val.get_varint()?);
+                },
+
+                0xb001 => {
+                    tp.enable_owd = Some(val.get_varint()?);
                 },
 
                 // Ignore unknown parameters.
@@ -9010,6 +9108,15 @@ impl TransportParams {
                 octets::varint_len(enable_multipath),
             )?;
             b.put_varint(enable_multipath)?;
+        }
+
+        if let Some(enable_timestamp) = tp.enable_owd {
+            TransportParams::encode_param(
+                &mut b,
+                0xb001,
+                octets::varint_len(enable_timestamp),
+            )?;
+            b.put_varint(enable_timestamp)?;
         }
 
         let out_len = b.off();
@@ -9610,6 +9717,7 @@ mod tests {
             retry_source_connection_id: Some(b"retry".to_vec().into()),
             max_datagram_frame_size: Some(32),
             enable_multipath: Some(1),
+            enable_owd: Some(3),
         };
 
         let mut raw_params = [42; 256];
@@ -9641,6 +9749,7 @@ mod tests {
             retry_source_connection_id: None,
             max_datagram_frame_size: Some(32),
             enable_multipath: Some(1),
+            enable_owd: Some(3),
         };
 
         let mut raw_params = [42; 256];

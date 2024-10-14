@@ -196,6 +196,12 @@ pub enum Frame {
         seq_num: u64,
         status: u64,
     },
+
+    OWD {
+        space_identifier: u64,
+        ts_sent: u64,
+        owd_report: Vec<u64>,
+    }
 }
 
 impl Frame {
@@ -340,6 +346,21 @@ impl Frame {
                 status: b.get_varint()?,
             },
 
+            0x02F5 => {
+                let space_identifier = b.get_varint()?;
+                let ts_sent = b.get_varint()?;
+                let num_owd_reports = b.get_varint()?;
+                let mut owd_report = Vec::with_capacity(num_owd_reports as usize);
+                for _ in 0..num_owd_reports {
+                    owd_report.push(b.get_varint()?);
+                }
+                Frame::OWD {
+                    space_identifier,
+                    ts_sent,
+                    owd_report,
+                }
+            },
+
             _ => return Err(Error::InvalidFrame),
         };
 
@@ -360,6 +381,7 @@ impl Frame {
             (packet::Type::ZeroRTT, Frame::ACKMP { .. }) => false,
             (packet::Type::ZeroRTT, Frame::PathAbandon { .. }) => false,
             (packet::Type::ZeroRTT, Frame::PathStatus { .. }) => false,
+            (packet::Type::ZeroRTT, Frame::OWD { .. }) => false,
 
             // ACK, CRYPTO and CONNECTION_CLOSE can be sent on all other packet
             // types.
@@ -376,6 +398,7 @@ impl Frame {
         };
 
         if !allowed {
+            debug!("Frame not allowed on pkt: {:#?} {:#?}", pkt, frame);
             return Err(Error::InvalidPacket);
         }
 
@@ -619,6 +642,16 @@ impl Frame {
                 b.put_varint(*seq_num)?;
                 b.put_varint(*status)?;
             },
+
+            Frame::OWD { space_identifier, ts_sent, owd_report } => {
+                b.put_varint(0x02F5)?;
+                b.put_varint(*space_identifier)?;
+                b.put_varint(*ts_sent)?;
+                b.put_varint(owd_report.len() as u64)?;
+                for owd in owd_report {
+                    b.put_varint(*owd)?;
+                }
+            },
         }
 
         Ok(before - b.cap())
@@ -839,6 +872,19 @@ impl Frame {
                 octets::varint_len(*dcid_seq_num) +
                 octets::varint_len(*seq_num) +
                 octets::varint_len(*status)
+            },
+
+            Frame::OWD { space_identifier, ts_sent, owd_report } => {
+                let mut owd_report_len = 0;
+                for i in 0..owd_report.len() {
+                    owd_report_len += octets::varint_len(owd_report[i]);
+                }
+
+                2 + // frame type
+                octets::varint_len(*space_identifier) +
+                octets::varint_len(*ts_sent) +
+                octets::varint_len(owd_report.len() as u64) +
+                owd_report_len
             },
         }
     }
@@ -1103,6 +1149,12 @@ impl Frame {
                 seq_num: *seq_num,
                 status: *status,
             },
+
+            Frame::OWD { space_identifier, ts_sent, owd_report } => QuicFrame::OWD {
+                space_identifier: *space_identifier,
+                ts_sent: *ts_sent,
+                owd_report: owd_report.clone().to_vec(),
+            },
         }
     }
 }
@@ -1302,6 +1354,13 @@ impl std::fmt::Debug for Frame {
                 write!(
                     f,
                     "PATH_STATUS dcid_seq_num={dcid_seq_num:x} seq_num={seq_num:x} status={status:x}",
+                )?;
+            },
+
+            Frame::OWD { space_identifier, ts_sent, owd_report } => {
+                write!(
+                    f,
+                    "OWD space_id={space_identifier} ts_sent={ts_sent} owd_report={owd_report:?}",
                 )?;
             },
         }

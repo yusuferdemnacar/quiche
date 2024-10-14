@@ -29,7 +29,6 @@
 use std::cmp::max;
 use std::cmp::min;
 use std::collections::VecDeque;
-use std::ops::Div;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -57,6 +56,8 @@ pub struct State {
     last_rollover: Option<Instant>,
 
     current_delays: VecDeque<DelaySample>,
+
+    pub owd_report: Option<Vec<u64>>,
 }
 
 pub static LEDBAT: CongestionControlOps = CongestionControlOps {
@@ -117,11 +118,14 @@ fn on_packets_acked(
     //        delay = acknowledgement.delay
     //        update_base_delay(delay)
     //        update_current_delay(delay)
-
-    // Should be called once per packet / measurement sample
-    let owd_meas = r.latest_rtt.div(2);
-    update_base_delay(r, now, owd_meas);
-    update_current_delay(r, now, owd_meas);
+    if r.ledbat_state.owd_report.is_some() {
+        let report = r.ledbat_state.owd_report.take().unwrap();
+        for owd in report {
+            let owd_duration = Duration::from_micros(owd);
+            update_base_delay(r, now, owd_duration);
+            update_current_delay(r, now, owd_duration);
+        }
+    }
 
     //    queuing_delay = FILTER(current_delays) - MIN(base_delays)
     //    off_target = (TARGET - queuing_delay) / TARGET
@@ -193,6 +197,7 @@ fn debug_fmt(r: &Recovery, f: &mut std::fmt::Formatter) -> std::fmt::Result {
     )
 }
 
+
 fn update_current_delay(r: &mut Recovery, now: Instant, delay: Duration) {
     let s = &mut r.ledbat_state;
 
@@ -241,8 +246,10 @@ fn update_base_delay(r: &mut Recovery, now: Instant, base_delay: Duration) {
         }
 
         s.base_delays.push_back(base_delay);
+        trace!("LEDBAT rollover: base_delays={:?}", s.base_delays)
     } else {
         let b = s.base_delays.back_mut().unwrap();
+        // trace!("LEDBAT base_delay update: current={b:?}, update={base_delay:?}");
         *b = min(*b, base_delay);
     }
 }
