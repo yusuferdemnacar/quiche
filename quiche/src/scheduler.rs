@@ -109,12 +109,14 @@ pub trait MultipathScheduler: Debug {
 #[derive(Debug, Default)]
 pub struct MinRTT {
     decisions: SchedulingDecisions,
+
+    idle_probe_timeout: Duration,
 }
 
 impl MinRTT {
     /// new minrtt scheduler
     pub fn new() -> Self {
-        MinRTT { decisions: [0,0,0] }
+        MinRTT { decisions: [0,0,0], idle_probe_timeout: Duration::from_millis(100) }
     }
     /// Internal get_best_path method,
     /// Taken from [`Connection::get_send_path_id()`]
@@ -166,7 +168,7 @@ impl MultipathScheduler for MinRTT {
             return Some((p.local_addr(), p.peer_addr(), SendInstructions::all()));
         }
 
-        if let Some(p) = probe_idle_paths(conn, Duration::from_millis(1000)) {
+        if let Some(p) = probe_idle_paths(conn, self.idle_probe_timeout) {
             self.decisions[p.0] += 1;
             return Some((p.1, p.2, SendInstructions::all()));
         }
