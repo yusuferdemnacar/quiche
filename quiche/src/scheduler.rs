@@ -123,6 +123,15 @@ impl MinRTT {
     fn _get_best_path<'a>(&mut self, conn: &'a Connection) -> Option<(usize, &'a Path)> {
         let mut consider_standby = false;
         loop {
+            let next_dgram_len = conn.dgram_send_queue.peek_front_len();
+            let min_cwnd = match (next_dgram_len, consider_standby) {
+                // Usual overhead: 40 = 21 (QUIC header) + 3 (packet number) + 16 (crypto overhead)
+                (Some(v), false) => v + 21 + 4 + 16 + 10,
+                // Shouldn't this be higher since no valid packet can be constructed with this?
+                // What impact does this have on "is_app_limited"?
+                _ => 1,
+            };
+            log::trace!("MinRTT: dgram_send_queue={}, min_cwnd={}", conn.dgram_send_queue_len(), min_cwnd);
             if let Some(p) = conn
                 .paths
                 .iter()
@@ -139,7 +148,7 @@ impl MinRTT {
                     );
                     (consider_standby || !p.is_standby())
                     && p.active()
-                    && p.recovery.cwnd_available() > 0
+                    && p.recovery.cwnd_available() >= min_cwnd
                     // Don't send on PTOed paths unless loss probes are queued (that will be reinjected by send_single)
                     && (p.recovery.pto_count == 0 || p.recovery.cwnd_available() == usize::MAX)
                 })
