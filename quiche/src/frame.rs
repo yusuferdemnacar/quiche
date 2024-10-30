@@ -897,7 +897,8 @@ impl Frame {
                 Frame::ACK { .. } |
                 Frame::ApplicationClose { .. } |
                 Frame::ConnectionClose { .. } |
-                Frame::ACKMP { .. }
+                Frame::ACKMP { .. } |
+                Frame::OWD { .. }
         )
     }
 
