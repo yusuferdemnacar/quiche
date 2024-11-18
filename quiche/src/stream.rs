@@ -146,7 +146,7 @@ pub struct StreamMap {
     /// same urgency level Non-incremental streams are scheduled first, in the
     /// order of their stream IDs, and incremental streams are scheduled in a
     /// round-robin fashion after all non-incremental streams have been flushed.
-    flushable: BTreeMap<u8, (BinaryHeap<std::cmp::Reverse<u64>>, VecDeque<u64>)>,
+    pub flushable: BTreeMap<u8, (BinaryHeap<std::cmp::Reverse<u64>>, VecDeque<u64>)>,
 
     /// Set of stream IDs corresponding to streams that have outstanding data
     /// to read. This is used to generate a `StreamIter` of streams without
@@ -211,6 +211,48 @@ impl StreamMap {
     /// Returns the mutable stream with the given ID if it exists.
     pub fn get_mut(&mut self, id: u64) -> Option<&mut Stream> {
         self.streams.get_mut(&id)
+    }
+
+    pub fn get_stream_caps(&mut self) -> HashMap<u64, (usize, u64)> {
+        self.streams.iter().map(|s| (*s.0, (s.1.send.cap().unwrap_or_default(), s.1.send.off))).collect()
+    }
+
+    pub fn get_stream_sizes(&mut self) -> HashMap<u64, (u64, u64)> {
+        self.streams.iter().map(|(sid, stream)| (*sid, (stream.send.len, stream.send.off_front()))).collect()
+    }
+
+    //pub fn iter_vec_flushable<'a>(&'a self) -> Vec<(&u64, &Stream)> {
+    //    self.streams.iter().filter(|(_, s)| s.is_flushable()).collect()
+    //}
+
+    //pub fn ref_flushable(&self) -> &BTreeMap<u8, (BinaryHeap<std::cmp::Reverse<u64>>, VecDeque<u64>)> {
+    //    &self.flushable
+    //}
+
+    pub fn remove_spent_flushables(&mut self) {
+        //TODO: take ownership of flushable queue by encapsulating it within an Option; requires (probably) extensive changes in methods, and while less efficient this works, too
+        let mut flushable = self.flushable.clone();
+        for (_, s) in flushable.iter_mut() {
+            s.0 =
+                s.0.iter()
+                    .filter(|s| match self.get(s.0) {
+                        Some(v) => v.is_flushable(),
+                        None => false,
+                    })
+                    .map(|s| *s)
+                    .collect();
+
+            s.1 =
+                s.1.iter()
+                    .filter(|s| match self.get(**s) {
+                        Some(v) => v.is_flushable(),
+                        None => false,
+                    })
+                    .map(|s| *s)
+                    .collect();
+        }
+
+        self.flushable = flushable;
     }
 
     /// Returns the mutable stream with the given ID if it exists, or creates
@@ -1196,6 +1238,10 @@ pub struct SendBuf {
 
     /// The error code received via STOP_SENDING.
     error: Option<u64>,
+
+    /// List of offsets that have been emitted in emit_from_off, but that are beyond the current
+    /// stream_off [starting_off, ending_off)
+    written_off_ranges: Option<HashMap<u64, u64>>
 }
 
 impl SendBuf {
@@ -1276,6 +1322,18 @@ impl SendBuf {
         Ok(len)
     }
 
+    fn get_pos_from_off(&self, off: u64) -> usize {
+        let mut pos = 0;
+        while let Some(buf) = self.data.get(pos + 1) {
+            if buf.off > off {
+                break;
+            }
+            pos += 1;
+        }
+
+        pos
+    }
+
     /// Writes data from the send buffer into the given output buffer.
     pub fn emit(&mut self, out: &mut [u8]) -> Result<(usize, bool)> {
         let mut out_len = out.len();
@@ -1283,10 +1341,10 @@ impl SendBuf {
 
         let mut next_off = out_off;
 
-        while out_len > 0 &&
-            self.ready() &&
-            self.off_front() == next_off &&
-            self.off_front() < self.max_data
+        while out_len > 0
+            && self.ready()
+            && self.off_front() == next_off
+            && self.off_front() < self.max_data
         {
             let buf = match self.data.get_mut(self.pos) {
                 Some(v) => v,
@@ -1337,6 +1395,109 @@ impl SendBuf {
         Ok((out.len() - out_len, fin))
     }
 
+
+    pub fn emit_from_off(&mut self, out: &mut [u8], off: u64) -> Result<(usize, bool)> {
+        //make sure not to write past the maximum offset
+        let mut out_len = std::cmp::min(out.len(), (self.off - off) as usize);
+        //let out_off = std::cmp::min(self.off_front(), off);
+        let out_off = off;
+
+        let mut next_off = out_off;
+
+        let update_self = self.off_front() < out_off + out_len as u64 && self.off_front() >= out_off;
+        let off_beyond_stream_off = self.off_front() < out_off;
+
+        // println!("Emitting: out_len: {:?}, self.off_front: {:?}, from off: {:?}, self_off: {:?}", out_len, self.off_front(), off, self.off);
+
+        // 684, 1017612, 1016928
+        while out_len > 0
+            && !self.data.is_empty()
+            && (self.off_front() < self.off || off < self.off)
+        {
+            let pos = self.get_pos_from_off(next_off);
+            let buf = match self.data.get_mut(pos) {
+                Some(v) => v,
+                None => break,
+            };
+
+            let buf_off = buf.off;
+            let buf_pos = next_off - buf_off;
+            let old_buf_pos = buf.pos;
+            buf.pos = buf_pos as usize;
+            let buf_len = std::cmp::min(buf.len(), out_len);
+            let partial =  buf_len < buf.len();
+
+
+            let out_pos = (next_off - out_off) as usize;
+
+            out[out_pos..out_pos + buf_len].copy_from_slice(&buf[..buf_len]);
+
+
+
+            out_len -= buf_len;
+
+            next_off = buf.off() + buf_len as u64;
+            let max_off = std::cmp::max(old_buf_pos, buf_pos as usize + buf_len);
+
+            if update_self {
+                self.len -= (max_off - old_buf_pos ) as u64;
+                buf.pos = max_off;
+                if !partial && self.pos <= pos {
+                    self.pos += 1;
+                }
+            }
+            else {
+                buf.pos = old_buf_pos;
+            }
+            if partial {
+                break;
+            }
+
+
+        }
+
+        if off_beyond_stream_off {
+                let mut written_off_ranges = self.written_off_ranges.take().unwrap_or_default();
+                match written_off_ranges.get(&off) {
+                    Some(end) => {
+                        if *end < next_off {
+                            written_off_ranges.insert(off, next_off);
+                        }
+                    },
+                    None => {
+                        written_off_ranges.insert(off, next_off);
+                    },
+                }
+
+                self.written_off_ranges = Some(written_off_ranges);
+        }
+
+
+        let fin = self.fin_off == Some(next_off);
+        self.emit_off = cmp::max(self.emit_off, next_off);
+
+        let written_off_ranges = self.written_off_ranges.take().unwrap_or_default();
+        written_off_ranges.iter().for_each(|(s,e)| {
+            let off_front = self.off_front();
+
+            if *s <= off_front && *e > off_front {
+                let pos = self.get_pos_from_off(*e);
+                match self.data.get_mut(pos) {
+                    Some(buf) => {
+                        buf.pos = (*e - buf.off) as usize;
+                        self.pos = pos;
+                        self.len -= *e - off_front;
+                    },
+                    None => {},
+                }
+            }
+        });
+
+        self.written_off_ranges = Some(written_off_ranges.iter().filter(|(_, e)| **e >= self.off_front()).map(|(s,e)| (*s, *e)).collect());
+
+
+        Ok((out.len() - out_len, fin))
+    }
     /// Updates the max_data limit to the given value.
     pub fn update_max_data(&mut self, max_data: u64) {
         self.max_data = cmp::max(self.max_data, max_data);
@@ -1661,6 +1822,17 @@ impl RangeBuf {
     /// Consumes the starting `count` bytes of `self`.
     pub fn consume(&mut self, count: usize) {
         self.pos += count;
+    }
+
+    /// Write data from the internal data buffer into the given output buffer
+    pub fn emit(&mut self, out: &mut [u8]) -> Result<(usize, bool)> {
+        let buf_len = cmp::min(self.len(), out.len());
+
+        out[..buf_len].copy_from_slice(&self.data[..buf_len]);
+
+        self.consume(buf_len);
+
+        Ok((buf_len, self.fin))
     }
 
     /// Splits the buffer into two at the given index.
@@ -3447,5 +3619,255 @@ mod tests {
         let (fin_off, unsent) = send.stop(0).unwrap();
         assert_eq!(fin_off, 50);
         assert_eq!(unsent, 0);
+    }
+    use crate::rand;
+
+    #[test]
+    fn both_sendbuf_emits_do_the_same() {
+        const LEN: usize = 1000;
+        let data1 : &mut [u8] = &mut [0; LEN];
+        rand::rand_bytes(data1);
+
+        let data2 : &mut [u8] = &mut [0; LEN];
+        data2.copy_from_slice(data1);
+
+        assert_eq!(data1, data2);
+
+        let mut sbuf_1 = SendBuf::new(u64::MAX);
+        let mut sbuf_2 = SendBuf::new(u64::MAX);
+        let o1 = sbuf_1.write(data1, true);
+        let o2 = sbuf_2.write(data2, true);
+        assert_eq!(o1, o2);
+        assert_eq!(sbuf_1.off, sbuf_2.off);
+
+        let out_1 = &mut [0; LEN];
+        let out_2 = &mut [0; LEN];
+        assert_eq!(out_1, out_2);
+
+        let off = 5;
+        let _ = sbuf_1.emit(&mut out_1[0..off]);
+        let _ = sbuf_2.emit(&mut out_2[0..off]);
+        assert_eq!(out_1, out_2);
+
+        let o1 = sbuf_1.emit(&mut out_1[off..]);
+        let o2 = sbuf_2.emit_from_off(&mut out_2[off..], off as u64);
+
+        assert_eq!(out_1, out_2);
+        assert_eq!(o1, o2);
+
+        assert_eq!(sbuf_1.pos, sbuf_2.pos);
+        assert_eq!(sbuf_1.emit_off, sbuf_2.emit_off);
+        assert_eq!(sbuf_1.len, sbuf_2.len);
+        assert_eq!(sbuf_1.fin_off, sbuf_2.fin_off);
+
+    }
+
+    #[test]
+    fn sendbuf_emit_from_low_off_does_not_confuse_emit() {
+        const LEN: usize = 1000;
+        let data1 : &mut [u8] = &mut [0; LEN];
+        rand::rand_bytes(data1);
+
+        let data2 : &mut [u8] = &mut [0; LEN];
+        data2.copy_from_slice(data1);
+
+        assert_eq!(data1, data2);
+
+        let mut sbuf_1 = SendBuf::new(u64::MAX);
+        let mut sbuf_2 = SendBuf::new(u64::MAX);
+        let o1 = sbuf_1.write(data1, true);
+        let o2 = sbuf_2.write(data2, true);
+        assert_eq!(o1, o2);
+        assert_eq!(sbuf_1.off, sbuf_2.off);
+
+        let out_1 = &mut [0; LEN];
+        let out_2 = &mut [0; LEN];
+        assert_eq!(out_1, out_2);
+
+        let off = 30;
+        let _ = sbuf_1.emit(&mut out_1[0..off]);
+        let _ = sbuf_2.emit(&mut out_2[0..off]);
+        assert_eq!(out_1, out_2);
+
+        let dup_off = 5;
+        let dup_len = 10;
+        assert!(dup_off + dup_len < off);
+
+        let dup = match sbuf_2.emit_from_off(&mut out_2[dup_off..dup_off+dup_len], dup_off as u64) {
+            Ok(v) => v,
+            Err(_) => panic!("emit_from_off provided an error!"),
+        };
+        assert_eq!(dup.0, dup_len);
+
+
+        let o1 = sbuf_1.emit(&mut out_1[off..]);
+        let o2 = sbuf_2.emit(&mut out_2[off..]);
+
+        assert_eq!(out_1, out_2);
+        assert_eq!(o1, o2);
+
+        assert_eq!(sbuf_1.pos, sbuf_2.pos);
+        assert_eq!(sbuf_1.emit_off, sbuf_2.emit_off);
+        assert_eq!(sbuf_1.len, sbuf_2.len);
+        assert_eq!(sbuf_1.fin_off, sbuf_2.fin_off);
+
+    }
+
+    #[test]
+    fn sendbuf_emit_past_sendbuf_off_works_like_normal_emit() {
+        const LEN: usize = 1000;
+        let data1 : &mut [u8] = &mut [0; LEN];
+        rand::rand_bytes(data1);
+
+        let data2 : &mut [u8] = &mut [0; LEN];
+        data2.copy_from_slice(data1);
+
+        assert_eq!(data1, data2);
+
+        let mut sbuf_1 = SendBuf::new(u64::MAX);
+        let mut sbuf_2 = SendBuf::new(u64::MAX);
+        let o1 = sbuf_1.write(data1, true);
+        let o2 = sbuf_2.write(data2, true);
+        assert_eq!(o1, o2);
+        assert_eq!(sbuf_1.off, sbuf_2.off);
+
+        let out_1 = &mut [0; LEN];
+        let out_2 = &mut [0; LEN];
+        assert_eq!(out_1, out_2);
+
+        let off = 30;
+        let _ = sbuf_1.emit(&mut out_1[0..off]);
+        let _ = sbuf_2.emit(&mut out_2[0..off]);
+        assert_eq!(out_1, out_2);
+
+        let second_off = off + 30;
+        let lower_off = off -5;
+        let _ = sbuf_1.emit(&mut out_1[off..second_off]);
+        let _ = sbuf_2.emit_from_off(&mut out_2[lower_off..second_off], lower_off as u64);
+
+        assert_eq!(out_1, out_2);
+        assert_eq!(sbuf_1.pos, sbuf_2.pos);
+        assert_eq!(sbuf_1.emit_off, sbuf_2.emit_off);
+        assert_eq!(sbuf_1.len, sbuf_2.len);
+        assert_eq!(sbuf_1.fin_off, sbuf_2.fin_off);
+        let b1 = match sbuf_1.data.get(sbuf_1.pos) {
+            Some(v) => v,
+            None => panic!("Could not access Sbuf 1 range buffer at current position!"),
+        };
+        let b2 = match sbuf_2.data.get(sbuf_2.pos) {
+            Some(v) => v,
+            None => panic!("Could not access Sbuf 2 range buffer at current position!"),
+        };
+        assert_eq!(b1.pos, b2.pos);
+        assert_eq!(b1.off, b2.off);
+        assert_eq!(b1.off(), b2.off());
+
+        let o1 = sbuf_1.emit(&mut out_1[second_off..]);
+        let o2 = sbuf_2.emit(&mut out_2[second_off..]);
+
+        assert_eq!(out_1.len(), out_2.len());
+        for i in 0..out_1.len() {
+            assert_eq!(out_1[i], out_2[i], "Elements at place {} are not equal:\nleft :{:?}\nright:{:?}", i, out_1, out_2);
+        }
+        assert_eq!(o1, o2);
+
+        assert_eq!(sbuf_1.pos, sbuf_2.pos);
+        assert_eq!(sbuf_1.emit_off, sbuf_2.emit_off);
+        assert_eq!(sbuf_1.len, sbuf_2.len);
+        assert_eq!(sbuf_1.fin_off, sbuf_2.fin_off);
+    }
+
+    #[test]
+    fn sendbuf_emit_is_unaffected_by_emit_beyond_off() {
+        const LEN: usize = 1000;
+        let data1 : &mut [u8] = &mut [0; LEN];
+        rand::rand_bytes(data1);
+
+        let data2 : &mut [u8] = &mut [0; LEN];
+        data2.copy_from_slice(data1);
+
+        assert_eq!(data1, data2);
+
+        let mut sbuf_1 = SendBuf::new(u64::MAX);
+        let mut sbuf_2 = SendBuf::new(u64::MAX);
+        let o1 = sbuf_1.write(data1, true);
+        let o2 = sbuf_2.write(data2, true);
+        assert_eq!(o1, o2);
+        assert_eq!(sbuf_1.off, sbuf_2.off);
+
+        let out_1 = &mut [0; LEN];
+        let out_2 = &mut [0; LEN];
+        assert_eq!(out_1, out_2);
+
+        let off = 30;
+        let _ = sbuf_1.emit(&mut out_1[0..off]);
+        let _ = sbuf_2.emit(&mut out_2[0..off]);
+        assert_eq!(out_1, out_2);
+
+        let emit_off = 123;
+        let emit_off_len = 33;
+        let _ = sbuf_2.emit_from_off(&mut out_2[emit_off..emit_off+emit_off_len], emit_off as u64);
+
+
+        let o1 = sbuf_1.emit(&mut out_1[off..]);
+        let o2 = sbuf_2.emit(&mut out_2[off..]);
+
+        assert_eq!(out_1.len(), out_2.len());
+        for i in 0..out_1.len() {
+            assert_eq!(out_1[i], out_2[i], "Elements at place {} are not equal:\nleft :{:?}\nright:{:?}", i, out_1, out_2);
+        }
+        assert_eq!(o1, o2);
+        assert_eq!(sbuf_1.pos, sbuf_2.pos);
+        assert_eq!(sbuf_1.emit_off, sbuf_2.emit_off);
+        assert_eq!(sbuf_1.len, sbuf_2.len);
+        assert_eq!(sbuf_1.fin_off, sbuf_2.fin_off);
+    }
+
+    #[test]
+    fn sendbuf_emit_updates_off_correctly() {
+        const LEN: usize = 1000;
+        let data1 : &mut [u8] = &mut [0; LEN];
+        rand::rand_bytes(data1);
+
+        let data2 : &mut [u8] = &mut [0; LEN];
+        data2.copy_from_slice(data1);
+
+        assert_eq!(data1, data2);
+
+        let mut sbuf_1 = SendBuf::new(u64::MAX);
+        let mut sbuf_2 = SendBuf::new(u64::MAX);
+        let o1 = sbuf_1.write(data1, true);
+        let o2 = sbuf_2.write(data2, true);
+        assert_eq!(o1, o2);
+        assert_eq!(sbuf_1.off, sbuf_2.off);
+
+        let out_1 = &mut [0; LEN];
+        let out_2 = &mut [0; LEN];
+        assert_eq!(out_1, out_2);
+
+        let off = 66;
+        let _ = sbuf_1.emit(&mut out_1[0..off]);
+        let _ = sbuf_2.emit(&mut out_2[0..off]);
+        assert_eq!(out_1, out_2);
+
+        let emit_off = 123;
+        let emit_off_len = 33;
+        let _ = sbuf_2.emit_from_off(&mut out_2[emit_off..emit_off+emit_off_len], emit_off as u64);
+
+        let _ = sbuf_1.emit(&mut out_1[off..emit_off+emit_off_len]);
+        let _ = sbuf_2.emit_from_off(&mut out_2[off..emit_off+1], off as u64);
+
+
+        let _ = sbuf_1.emit(&mut out_1[emit_off+emit_off_len..]);
+        let _ = sbuf_2.emit(&mut out_2[emit_off+emit_off_len..]);
+
+        for i in 0..out_1.len() {
+            assert_eq!(out_1[i], out_2[i], "Elements at place {} are not equal:\nleft :{:?}\nright:{:?}", i, out_1, out_2);
+        }
+        assert_eq!(sbuf_1.pos, sbuf_2.pos);
+        assert_eq!(sbuf_1.emit_off, sbuf_2.emit_off);
+        assert_eq!(sbuf_1.len, sbuf_2.len);
+        assert_eq!(sbuf_1.fin_off, sbuf_2.fin_off);
+
     }
 }
