@@ -384,6 +384,7 @@ extern crate log;
 
 use flowcontrol::AutotuneStrategy;
 use flowcontrol::FlowControlConfig;
+use path::StreamData;
 #[cfg(feature = "qlog")]
 use qlog::events::connectivity::TransportOwner;
 #[cfg(feature = "qlog")]
@@ -4961,6 +4962,1433 @@ impl Connection {
         Ok((pkt_type, written))
     }
 
+    /// Returns a collection of a 3-tuple containing a path id with corresponding local and peer
+    /// addresses
+    pub fn get_all_usable_paths(&self) -> VecDeque<(usize, SocketAddr, SocketAddr)> {
+        //self.paths.iter().filter(|(_, p)| p.usable()).map(|(pid, path)| (pid, path.local_addr(), path.peer_addr())).collect()
+        self.paths.iter().map(|(pid, path)| (pid, path.local_addr(), path.peer_addr())).collect()
+    }
+
+    /// Generates a packet for a given path. Needs to be called repeatedly for all paths, until
+    /// Err::Done is returned
+    pub fn get_packet_for_path(
+        &mut self, out: &mut [u8], send_pid: usize, has_initial: bool,
+        now: time::Instant,
+    ) -> Result<(packet::Type, usize, SendInfo)> {
+        //Result<(usize, SendInfo)>
+        if out.is_empty() {
+            return Err(Error::BufferTooShort);
+        }
+
+        if self.is_draining() {
+            return Err(Error::Done);
+        }
+
+        let mut b = octets::OctetsMut::with_slice(out);
+        let pkt_type = self.write_pkt_type(send_pid)?;
+        let epoch = pkt_type.to_epoch()?;
+        let mut left = b.cap();
+        let is_closing = self.local_error.is_some();
+        let max_dgram_len = self.dgram_max_writable_len();
+
+        let multiple_application_data_pkt_num_spaces =
+            self.use_path_pkt_num_space(epoch);
+
+        let consider_standby_paths = self.paths.consider_standby_paths();
+        let is_app_limited = self.delivery_rate_check_if_app_limited(send_pid);
+        let crypto_space = self.pkt_num_spaces.crypto.get_mut(epoch);
+
+        let multipath = self.paths.multipath();
+        let n_paths = self.paths.len();
+
+        let path = self.paths.get_mut(send_pid)?;
+        let needs_ack_eliciting = path.needs_ack_eliciting;
+
+        let dcid_seq = path.active_dcid_seq.ok_or(Error::OutOfIdentifiers)?;
+
+        let space_id = if multiple_application_data_pkt_num_spaces {
+            dcid_seq
+        } else {
+            packet::INITIAL_PACKET_NUMBER_SPACE_ID
+        };
+        let pkt_space = self
+            .pkt_num_spaces
+            .spaces
+            .get_mut_or_create(epoch, space_id);
+
+        let pn = pkt_space.next_pkt_num;
+        let pn_len = packet::pkt_num_len(pn)?;
+
+        // The AEAD overhead at the current encryption level.
+        let crypto_overhead =
+            crypto_space.crypto_overhead().ok_or(Error::Done)?;
+
+        let dcid =
+            ConnectionId::from_ref(self.ids.get_dcid(dcid_seq)?.cid.as_ref());
+
+        let scid = if let Some(scid_seq) = path.active_scid_seq {
+            ConnectionId::from_ref(self.ids.get_scid(scid_seq)?.cid.as_ref())
+        } else if pkt_type == packet::Type::Short {
+            ConnectionId::default()
+        } else {
+            return Err(Error::InvalidState);
+        };
+
+        let hdr = Header {
+            ty: pkt_type,
+
+            version: self.version,
+
+            dcid,
+            scid,
+
+            pkt_num: 0,
+            pkt_num_len: pn_len,
+
+            // Only clone token for Initial packets, as other packets don't have
+            // this field (Retry doesn't count, as it's not encoded as part of
+            // this code path).
+            token: if pkt_type == packet::Type::Initial {
+                self.token.clone()
+            } else {
+                None
+            },
+
+            versions: None,
+            key_phase: self.key_phase,
+        };
+
+        hdr.to_bytes(&mut b)?;
+
+        let hdr_trace = if log::max_level() == log::LevelFilter::Trace {
+            Some(format!("{hdr:?}"))
+        } else {
+            None
+        };
+
+        let hdr_ty = hdr.ty;
+
+        #[cfg(feature = "qlog")]
+        let qlog_pkt_hdr = self.qlog.streamer.as_ref().map(|_q| {
+            qlog::events::quic::PacketHeader::with_type(
+                hdr.ty.to_qlog(),
+                pn,
+                Some(hdr.version),
+                Some(&hdr.scid),
+                Some(&hdr.dcid),
+            )
+        });
+
+        // Calculate the space required for the packet, including the header
+        // the payload length, the packet number and the AEAD overhead.
+        let mut overhead = b.off() + pn_len + crypto_overhead;
+
+        // We assume that the payload length, which is only present in long
+        // header packets, can always be encoded with a 2-byte varint.
+        if pkt_type != packet::Type::Short {
+            overhead += PAYLOAD_LENGTH_LEN;
+        }
+
+        // Make sure we have enough space left for the packet overhead.
+        match left.checked_sub(overhead) {
+            Some(v) => left = v,
+
+            None => {
+                // We can't send more because there isn't enough space available
+                // in the output buffer.
+                //
+                // This usually happens when we try to send a new packet but
+                // failed because cwnd is almost full. In such case app_limited
+                // is set to false here to make cwnd grow when ACK is received.
+                path.recovery.update_app_limited(false);
+                return Err(Error::Done);
+            },
+        }
+
+        // Make sure there is enough space for the minimum payload length.
+        if left < PAYLOAD_MIN_LEN {
+            path.recovery.update_app_limited(false);
+            return Err(Error::Done);
+        }
+
+        let mut ack_eliciting = false;
+        let mut in_flight = false;
+        let mut has_data = false;
+
+        // Whether or not we should explicitly elicit an ACK via PING frame if we
+        // implicitly elicit one otherwise.
+        let ack_elicit_required = path.recovery.should_elicit_ack(epoch);
+
+        let header_offset = b.off();
+
+        // Reserve space for payload length in advance. Since we don't yet know
+        // what the final length will be, we reserve 2 bytes in all cases.
+        //
+        // Only long header packets have an explicit length field.
+        if pkt_type != packet::Type::Short {
+            b.skip(PAYLOAD_LENGTH_LEN)?;
+        }
+
+        packet::encode_pkt_num(pn, &mut b)?;
+
+        let payload_offset = b.off();
+
+        let cwnd_available =
+            path.recovery.cwnd_available().saturating_sub(overhead);
+
+        let left_before_packing_ack_frame = left;
+        left = cmp::min(left, cwnd_available);
+
+        let mut frames: SmallVec<[frame::Frame; 1]> = SmallVec::new();
+
+        let mut challenge_data: Option<[u8; 8]> = None;
+
+        if pkt_type != packet::Type::Short {
+
+
+            //ACK frames
+            if !multiple_application_data_pkt_num_spaces
+                && pkt_space.recv_pkt_need_ack.len() > 0
+                && (pkt_space.ack_elicited || ack_elicit_required)
+                && (!is_closing || (pkt_type == Type::Handshake && self.local_error.as_ref().map_or(false, |le| le.is_app)))
+                && path.active()
+            {
+                let ack_delay = pkt_space.largest_rx_pkt_time.elapsed();
+
+                let ack_delay = ack_delay.as_micros() as u64
+                    / 2_u64
+                        .pow(self.local_transport_params.ack_delay_exponent as u32);
+
+                let frame = frame::Frame::ACK {
+                    ack_delay,
+                    ranges: pkt_space.recv_pkt_need_ack.clone(),
+                    ecn_counts: None, // sending ECN is not supported at this time
+                };
+
+                if pkt_space.ack_elicited || frame.wire_len() < cwnd_available {
+                    // ACK-only packets are not congestion controlled so ACKs must
+                    // be bundled considering the buffer capacity only, and not the
+                    // available cwnd.
+                    if push_frame_to_pkt!(b, frames, frame, left) {
+                        pkt_space.ack_elicited = false;
+                    }
+                }
+
+
+            }
+
+            //ACKMP frames
+            if multiple_application_data_pkt_num_spaces
+                && !is_closing
+                && path.active()
+            {
+                #[allow(unused_mut)]
+                let mut wrote_ack_mp = false;
+                if let Some(active_scid_seq) = path.active_scid_seq {
+                    let pns = self.pkt_num_spaces.spaces.get_mut(epoch, active_scid_seq)?;
+
+                    if pns.recv_pkt_need_ack.len() > 0
+                        && (pns.ack_elicited || ack_elicit_required)
+                    {
+                        let ack_delay = pns.largest_rx_pkt_time.elapsed();
+
+                        let ack_delay = ack_delay.as_micros() as u64
+                            / 2_u64.pow(
+                                self.local_transport_params.ack_delay_exponent as u32,
+                            );
+
+                        let frame = frame::Frame::ACKMP {
+                            space_identifier: active_scid_seq,
+                            ack_delay,
+                            ranges: pns.recv_pkt_need_ack.clone(),
+                            ecn_counts: None, /* sending ECN is not supported at
+                                            * this time */
+                        };
+
+                        // When a PING frame needs to be sent, avoid sending the ACK if
+                        // there is not enough cwnd available for both (note that PING
+                        // frames are always 1 byte, so we just need to check that the
+                        // ACK's length is lower than cwnd).
+                        if pns.ack_elicited || frame.wire_len() < cwnd_available {
+                            if push_frame_to_pkt!(b, frames, frame, left) {
+                                pns.ack_elicited = false;
+                                // Disable bundling of ACKs from other paths for now.
+                                // Receiving an ACK resets the PTO count of a broken path.
+                                // wrote_ack_mp = true;
+                            }
+                        }
+                    }
+                    if wrote_ack_mp {
+                        for space_id in self
+                            .pkt_num_spaces
+                            .spaces
+                            .application_data_space_ids()
+                            .collect::<Vec<u64>>()
+                        {
+                            // Don't process twice the path's packet number space.
+                            if space_id == active_scid_seq {
+                                continue;
+                            }
+                            // If the SCID is no more present, do not raise an error.
+                            let pns_path_id = self
+                                .ids
+                                .get_scid(space_id)
+                                .ok()
+                                .and_then(|e| e.path_id);
+                            let pns = self
+                                .pkt_num_spaces
+                                .spaces
+                                .get_mut(epoch, space_id)?;
+                            if pns.recv_pkt_need_ack.len() > 0
+                                && (pns.ack_elicited || ack_elicit_required)
+                            {
+                                let ack_delay = pns.largest_rx_pkt_time.elapsed();
+
+                                let ack_delay = ack_delay.as_micros() as u64
+                                    / 2_u64.pow(
+                                        self.local_transport_params.ack_delay_exponent
+                                            as u32,
+                                    );
+
+                                let frame = frame::Frame::ACKMP {
+                                    space_identifier: space_id,
+                                    ack_delay,
+                                    ranges: pns.recv_pkt_need_ack.clone(),
+                                    ecn_counts: None, /* sending ECN is not
+                                                    * supported at
+                                                    * this time */
+                                };
+
+                                if push_frame_to_pkt!(b, frames, frame, left) {
+                                    // Continue advertising until we send the ACK_MP
+                                    // on
+                                    // its own path, unless the path is not active.
+                                    if let Some(path_id) = pns_path_id {
+                                        if !self.paths.get(path_id)?.active() {
+                                            pns.ack_elicited = false;
+                                        }
+                                    } else {
+                                        pns.ack_elicited = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+            }
+
+
+            let path = self.paths.get_mut(send_pid)?;
+            left = cmp::min(left, cwnd_available.saturating_sub(left_before_packing_ack_frame - left));
+
+            //Connection Close
+            if path.active() || n_paths == 1 {
+                if let Some(conn_err) = self.local_error.as_ref() {
+                    // Create ConnectionClose frame.
+                    let frame = frame::Frame::ConnectionClose {
+                        error_code: conn_err.error_code,
+                        frame_type: 0,
+                        reason: conn_err.reason.clone(),
+                    };
+
+                    if push_frame_to_pkt!(b, frames, frame, left) {
+                        let pto = path.recovery.pto();
+                        self.draining_timer = Some(now + (pto * 3));
+
+                        ack_eliciting = true;
+                        in_flight = true;
+                    }
+
+                }
+            }
+
+            //CRYPTO frame
+            if crypto_space.crypto_stream.is_flushable()
+                && left > frame::MAX_CRYPTO_OVERHEAD
+                && !is_closing
+                && path.active()
+            {
+                let crypto_off = crypto_space.crypto_stream.send.off_front();
+
+                let hdr_off = b.off();
+                let hdr_len = 1 + octets::varint_len(crypto_off) + 2;
+
+                if let Some(max_len) = left.checked_sub(hdr_len) {
+                    let (mut crypto_hdr, mut crypto_payload) = b.split_at(hdr_off + hdr_len)?;
+
+                    let (len, _) = crypto_space.crypto_stream.send.emit(&mut crypto_payload.as_mut()[..max_len])?;
+
+                    crypto_hdr.skip(hdr_off)?;
+
+                    frame::encode_crypto_header(crypto_off, len as u64, &mut crypto_hdr)?;
+
+                    b.skip(hdr_len + len)?;
+
+                    let frame = frame::Frame::CryptoHeader {
+                        offset: crypto_off,
+                        length: len,
+                    };
+
+                    if push_frame_to_pkt!(b, frames, frame, left) {
+                        ack_eliciting = true;
+                        in_flight = true;
+                        has_data = true;
+                    }
+                }
+            }
+
+            //For 0-RTT Packets
+            let mut dgram_emitted = false;
+            let dgrams_to_emit = max_dgram_len.is_some();
+            let stream_to_emit = self.streams.has_flushable();
+
+            let mut do_dgram = self.emit_dgram && dgrams_to_emit;
+            let do_stream = !self.emit_dgram && stream_to_emit;
+
+            if !do_stream && dgrams_to_emit {
+                do_dgram = true;
+            }
+            //This would be a lot less verbose...
+            //let do_dgram = max_d_dgram_len.is_some() && ( self.emit_dgram || !self.streams.has_flushable() );
+
+            if pkt_type == packet::Type::ZeroRTT
+                && left > frame::MAX_DGRAM_OVERHEAD
+                && !is_closing
+                && path.active()
+                && do_dgram
+            {
+                if let Some(max_dgram_payload) = max_dgram_len {
+                    while let Some(len) = self.dgram_send_queue.peek_front_len() {
+                        let hdr_off = b.off();
+                        let hdr_len = 1 + // frame type
+                            2; // length, always encode as 2-byte varint
+
+                        if (hdr_len + len) <= left {
+                            // Front of the queue fits this packet, send it.
+                            match self.dgram_send_queue.pop() {
+                                Some(data) => {
+                                    let (mut dgram_hdr, mut dgram_payload) =
+                                        b.split_at(hdr_off + hdr_len)?;
+
+                                    dgram_payload.as_mut()[..len]
+                                        .copy_from_slice(&data);
+
+                                    dgram_hdr.skip(hdr_off)?;
+
+                                    frame::encode_dgram_header(
+                                        len as u64,
+                                        &mut dgram_hdr,
+                                    )?;
+
+                                    // Advance the packet buffer's offset.
+                                    b.skip(hdr_len + len)?;
+
+                                    let frame =
+                                        frame::Frame::DatagramHeader { length: len };
+
+                                    if push_frame_to_pkt!(b, frames, frame, left) {
+                                        ack_eliciting = true;
+                                        in_flight = true;
+                                        dgram_emitted = true;
+                                        self.dgram_sent_count += 1;
+                                        path.dgram_sent_count += 1;
+                                    }
+                                },
+
+                                None => continue,
+                            };
+                        } else if len > max_dgram_payload {
+                            // This dgram frame will never fit. Let's purge it.
+                            self.dgram_send_queue.pop();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+
+            }
+
+            if pkt_type == packet::Type::ZeroRTT
+                && left > frame::MAX_STREAM_OVERHEAD
+                && !is_closing
+                && path.active()
+                && !dgram_emitted
+                //no need to check for standby paths, this is the only path if we're still in early data..
+            {
+                while let Some(stream_id) = self.streams.peek_flushable() {
+                    let stream = match self.streams.get_mut(stream_id) {
+                        Some(v) if !v.send.is_stopped() => v,
+                        _ => {
+                            self.streams.remove_flushable();
+                            continue;
+                        },
+                    };
+
+                    let stream_off = stream.send.off_front();
+
+                    let hdr_off = b.off();
+                    let hdr_len = 1 + // frame type
+                        octets::varint_len(stream_id) + // stream_id
+                        octets::varint_len(stream_off) + // offset
+                        2; // length, always encode as 2-byte varint
+
+                    let max_len = match left.checked_sub(hdr_len) {
+                        Some(v) => v,
+                        None => {
+                            self.streams.remove_flushable();
+                            continue;
+                        },
+                    };
+
+                    let (mut stream_hdr, mut stream_payload) =
+                        b.split_at(hdr_off + hdr_len)?;
+
+                    // Write stream data into the packet buffer.
+                    let (len, fin) =
+                        stream.send.emit(&mut stream_payload.as_mut()[..max_len])?;
+
+                    stream_hdr.skip(hdr_off)?;
+
+                    frame::encode_stream_header(
+                        stream_id,
+                        stream_off,
+                        len as u64,
+                        fin,
+                        &mut stream_hdr,
+                    )?;
+
+                    // Advance the packet buffer's offset.
+                    b.skip(hdr_len + len)?;
+
+                    let frame = frame::Frame::StreamHeader {
+                        stream_id,
+                        offset: stream_off,
+                        length: len,
+                        fin,
+                    };
+
+                    if push_frame_to_pkt!(b, frames, frame, left) {
+                        ack_eliciting = true;
+                        in_flight = true;
+                        has_data = true;
+                    }
+
+                    // If the stream is no longer flushable, remove it from the queue
+                    if !stream.is_flushable() {
+                        self.streams.remove_flushable();
+                    }
+
+                    break;
+                }
+
+            }
+
+            self.emit_dgram = !dgram_emitted;
+
+        }
+        else {
+            //TODO: use scheduled data
+            let path = self.paths.get_mut(send_pid)?;
+            //NOTE: inefficient, could rewrite with a match and ifs later on...
+            let mut frame_queue = path.frame_sched_buf.take().unwrap_or(VecDeque::new());
+            let mut stream_queue = path.stream_sched_buf.take().unwrap_or(VecDeque::new());
+
+
+            // Add frame from Frames Queue
+            while let Some(frame) = frame_queue.pop_front() {
+
+                //NOTE: cloning is inefficient here; add check if packet has enough space left before
+                //cloning a copy/don't push and break
+                if push_frame_to_pkt!(b, frames, frame.clone(), left) {
+                    // State is updated later on by iterating over frames list
+                } else {
+                    // packet is full
+                    // retain frame for the next packet
+                    frame_queue.push_front(frame);
+                    break;
+                }
+            }
+
+            path.frame_sched_buf = Some(frame_queue);
+            //Add stream data from Data queue
+
+            //TODO: move and integrate somewhere where it makes sense!
+            let mut dgram_emitted = false;
+
+            //TODO: find better loop condition: rewrite to while let and integrate checks if enough
+            //space is left in the body
+            let mut stream_items = stream_queue.len();
+
+            while let Some(data) = stream_queue.pop_front() {
+                if !(left > 0) {
+                    break;
+                }
+                if stream_items == 0 {
+                    stream_queue.push_front(data);
+                    break;
+
+                }
+                stream_items -= 1;
+
+                let correct_packet_type = pkt_type == packet::Type::Short || pkt_type == packet::Type::ZeroRTT;
+                let send_data = correct_packet_type && !is_closing && path.active();
+
+                match data {
+                    StreamData::Crypto{ len } => {
+                        //let crypto_space = self.pkt_num_spaces.crypto.get_mut(epoch);
+                        let crypto_off =
+                            crypto_space.crypto_stream.send.off_front();
+
+                        let hdr_off = b.off();
+                        let hdr_len = 1 + octets::varint_len(crypto_off) + 2;
+
+                        if let Some(max_len) = left.checked_sub(hdr_len) {
+                            let max_len = std::cmp::min(max_len, len);
+
+                            let (mut crypto_hdr, mut crypto_payload) =
+                                b.split_at(hdr_off + hdr_len)?;
+
+                            let (len, _) = crypto_space
+                                .crypto_stream
+                                .send
+                                .emit(&mut crypto_payload.as_mut()[..max_len])?;
+
+                            crypto_hdr.skip(hdr_off)?;
+
+                            frame::encode_crypto_header(
+                                crypto_off,
+                                len as u64,
+                                &mut crypto_hdr,
+                            )?;
+
+                            b.skip(hdr_len + len)?;
+
+                            let frame = frame::Frame::CryptoHeader {
+                                offset: crypto_off,
+                                length: len,
+                            };
+
+                            if push_frame_to_pkt!(b, frames, frame, left) {
+                                ack_eliciting = true;
+                                in_flight = true;
+                                has_data = true;
+                            }
+                        }
+                    },
+
+                    //TODO: understand and correct left> condition
+                    StreamData::Dgram { num } if send_data && left > frame::MAX_DGRAM_OVERHEAD => {
+
+                        if let Some(max_dgram_payload) = max_dgram_len {
+                            while let Some(len) = self.dgram_send_queue.peek_front_len() {
+
+                                let hdr_off = b.off();
+                                let hdr_len = 1 + 2;
+
+                                if (hdr_len + len) <= left {
+                                    match self.dgram_send_queue.pop() {
+                                        Some(data) => {
+                                            let (mut dgram_hdr, mut dgram_payload) = b.split_at(hdr_off + hdr_len,)?;
+
+                                            dgram_payload.as_mut()[..len]
+                                                .copy_from_slice(&data);
+
+                                            dgram_hdr.skip(hdr_off)?;
+
+                                            frame::encode_dgram_header(len as u64, &mut dgram_hdr)?;
+
+                                            b.skip(hdr_len + len)?;
+
+                                            let frame = frame::Frame::DatagramHeader { length: len };
+
+                                            if push_frame_to_pkt!(b, frames, frame, left) {
+                                                ack_eliciting = true; //DGRAMs are still ack_eliciting according to the RFC
+                                                in_flight = true;
+                                                dgram_emitted = true;
+                                            }
+
+                                            if num > 1 {
+                                                stream_queue.push_front(
+                                                    StreamData::Dgram {
+                                                        num: num - 1,
+                                                    },
+                                                );
+                                            }
+                                        },
+                                        None => continue,
+                                    };
+                                } else if len > max_dgram_payload {
+                                    self.dgram_send_queue.pop();
+                                    if num > 1 {
+                                        stream_queue.push_front(StreamData::Dgram {num: num - 1});
+
+                                        stream_items += 1;
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+
+                        }
+                    },
+
+                    //TODO: add !dgram_emitted?
+                    StreamData::Stream { sid, len } if send_data && (consider_standby_paths || !path.is_standby()) => {
+                        let stream = match self.streams.get_mut(sid as u64) {
+                            Some(v) if !v.send.is_stopped() => v,
+                            _ => {
+                                continue;
+                            },
+                        };
+
+                        let stream_off = stream.send.off_front();
+
+                        // Encode the frame.
+                        //
+                        // Instead of creating a `frame::Frame` object, encode the frame
+                        // directly into the packet buffer.
+                        //
+                        // First we reserve some space in the output buffer for writing
+                        // the frame header (we assume the length field is always a
+                        // 2-byte varint as we don't know the value yet).
+                        //
+                        // Then we emit the data from the stream's send buffer.
+                        //
+                        // Finally we go back and encode the frame header with the now
+                        // available information.
+                        let hdr_off = b.off();
+                        let hdr_len = 1 + // frame type
+                            octets::varint_len(sid as u64) + // stream_id
+                            octets::varint_len(stream_off) + // offset
+                            2; // length, always encode as 2-byte varint
+
+                        let mut max_len = match left.checked_sub(hdr_len) {
+                            Some(v) => v,
+                            None => {
+                                //self.streams.remove_flushable();
+                                continue;
+                            },
+                        };
+
+                        if len != 0 {
+                            max_len = cmp::min(len, max_len);
+                        }
+
+                        let (mut stream_hdr, mut stream_payload) =
+                            b.split_at(hdr_off + hdr_len)?;
+
+                        // Write stream data into the packet buffer.
+                        let (len, fin) = stream
+                            .send
+                            .emit(&mut stream_payload.as_mut()[..max_len])?;
+
+                        // Encode the frame's header.
+                        //
+                        // Due to how `OctetsMut::split_at()` works, `stream_hdr` starts
+                        // from the initial offset of `b` (rather than the current
+                        // offset), so it needs to be advanced to the initial frame
+                        // offset.
+                        stream_hdr.skip(hdr_off)?;
+
+                        frame::encode_stream_header(
+                            sid as u64,
+                            stream_off,
+                            len as u64,
+                            fin,
+                            &mut stream_hdr,
+                        )?;
+
+                        // Advance the packet buffer's offset.
+                        b.skip(hdr_len + len)?;
+
+                        let frame = frame::Frame::StreamHeader {
+                            stream_id: sid as u64,
+                            offset: stream_off,
+                            length: len,
+                            fin,
+                        };
+
+                        if push_frame_to_pkt!(b, frames, frame, left) {
+                            ack_eliciting = true;
+                            in_flight = true;
+                            has_data = true;
+                        }
+                    },
+
+                    //TODO: add !dgram_emitted?
+                    StreamData::DupStream { mut buf, sid } if send_data && (consider_standby_paths || !path.is_standby()) => {
+                        //TODO: Trafic Control!
+                        let stream_off = buf.off();
+
+                        let hdr_off = b.off();
+                        let hdr_len = 1 + // frame type
+                            octets::varint_len(sid as u64) + // stream_id
+                            octets::varint_len(stream_off) + // offset
+                            2; // length, always encode as 2-byte varint
+
+                        let max_len = match left.checked_sub(hdr_len) {
+                            Some(v) => v,
+                            None => {
+                                continue;
+                            },
+                        };
+
+                        let (mut stream_hdr, mut stream_payload) = b.split_at(hdr_off + hdr_len)?;
+
+                        // Write stream data into the packet buffer.
+                        // split buffer into available packet length, write buffer to packet
+                        let (len, fin) = buf.emit(&mut stream_payload.as_mut()[..max_len])?;
+
+                        //if only partial amount has been taken
+                        if !buf.is_empty() {
+                            stream_queue.push_front(StreamData::DupStream { buf, sid });
+                        }
+
+                        // Encode the frame's header.
+                        //
+                        // Due to how `OctetsMut::split_at()` works, `stream_hdr` starts
+                        // from the initial offset of `b` (rather than the current
+                        // offset), so it needs to be advanced to the initial frame
+                        // offset.
+                        stream_hdr.skip(hdr_off)?;
+
+                        frame::encode_stream_header(
+                            sid as u64,
+                            stream_off,
+                            len as u64,
+                            fin,
+                            &mut stream_hdr,
+                        )?;
+
+                        // Advance the packet buffer's offset.
+                        b.skip(hdr_len + len)?;
+
+                        let frame = frame::Frame::StreamHeader {
+                            stream_id: sid as u64,
+                            offset: stream_off,
+                            length: len,
+                            fin,
+                        };
+
+                        if push_frame_to_pkt!(b, frames, frame, left) {
+                            ack_eliciting = true;
+                            in_flight = true;
+                            has_data = true;
+                        }
+
+                    },
+
+                    StreamData::StreamOff { sid, off, len: len_to_write } if send_data && (consider_standby_paths || !path.is_standby()) => {
+                        println!("Trying to put stream data in the packet!");
+                        if len_to_write == 0 {
+                            continue;
+                        }
+                        let stream = match self.streams.get_mut(sid as u64) {
+                            Some(v) if !v.send.is_stopped() => v,
+                            _ => continue,
+                        };
+
+                        let stream_off = off;
+
+                        let hdr_off = b.off();
+                        let hdr_len = 1 + // frame type
+                            octets::varint_len(sid as u64) + // stream_id
+                            octets::varint_len(stream_off) + // offset
+                            2; // length, always encode as 2-byte varint
+
+                        let max_len = match left.checked_sub(hdr_len) {
+                            Some(v) => std::cmp::min(v, len_to_write),
+                            None => {
+                                //self.streams.remove_flushable();
+                                continue;
+                            },
+                        };
+
+                        let (mut stream_hdr, mut stream_payload) =
+                            b.split_at(hdr_off + hdr_len)?;
+
+                        // Write stream data into the packet buffer.
+                        let (len, fin) = stream
+                            .send
+                            .emit_from_off(&mut stream_payload.as_mut()[..max_len], off)?;
+
+                        // Encode the frame's header.
+                        stream_hdr.skip(hdr_off)?;
+
+                        frame::encode_stream_header(
+                            sid as u64,
+                            stream_off,
+                            len as u64,
+                            fin,
+                            &mut stream_hdr,
+                        )?;
+
+                        // Advance the packet buffer's offset.
+                        b.skip(hdr_len + len)?;
+
+                        let frame = frame::Frame::StreamHeader {
+                            stream_id: sid as u64,
+                            offset: stream_off,
+                            length: len,
+                            fin,
+                        };
+
+                        if push_frame_to_pkt!(b, frames, frame, left) {
+                            ack_eliciting = true;
+                            in_flight = true;
+                            has_data = true;
+                        }
+
+                        if len < len_to_write {
+                            stream_queue.push_front(StreamData::StreamOff{
+                                sid,
+                                off: off + len as u64,
+                                len: len_to_write - len
+                            });
+
+                        }
+
+                    },
+
+                    _ => {
+                        stream_queue.push_back(data);
+                    },
+
+                }
+            }
+
+            path.stream_sched_buf = Some(stream_queue);
+            //Apply state updates before giving away frames Vector
+            //let update = generate_state_update(&frames, self, now, send_pid);
+            //ack_eliciting = update.ack_eliciting;
+            //in_flight = update.in_flight;
+            //has_data = update.has_data;
+
+            let mut wrote_ack_mp = false; //TODO: shouldn't the scheduler already decide that??
+
+            let mut new_frames: SmallVec<[frame::Frame; 1]> = SmallVec::new();
+            for frame in &frames {
+                match frame {
+                    frame::Frame::ACK {
+                        ack_delay: _,
+                        ranges: _,
+                        ecn_counts: _,
+                    } => {
+                        let pkt_space = self
+                            .pkt_num_spaces
+                            .spaces
+                            .get_mut_or_create(epoch, space_id);
+                        pkt_space.ack_elicited = false;
+                    },
+                    frame::Frame::ACKMP {
+                        space_identifier,
+                        ack_delay: _,
+                        ranges: _,
+                        ecn_counts: _,
+                    } => {
+                        let pns = self.pkt_num_spaces.spaces.get_mut(epoch, *space_identifier)?;
+                        pns.ack_elicited = false;
+                        //TODO: only handle first ackmp in queue
+
+                        // Write bundled acks for all paths
+                        if !wrote_ack_mp {
+                            for space_id in self.pkt_num_spaces.spaces.application_data_space_ids().collect::<Vec<u64>>() {
+                                if space_id == *space_identifier {
+                                    continue;
+                                }
+
+                                let pns_path_id = self.ids.get_scid(space_id).ok().and_then(|e| e.path_id);
+                                let pns = self.pkt_num_spaces.spaces.get_mut(epoch, space_id)?;
+
+                                if pns.recv_pkt_need_ack.len() > 0
+                                    && (pns.ack_elicited /*|| ack_elicit_required*/)
+                                {
+                                    let ack_delay = pns.largest_rx_pkt_time.elapsed();
+
+                                    let ack_delay = ack_delay.as_micros() as u64 / 2_u64.pow(self.local_transport_params.ack_delay_exponent as u32);
+
+                                    let frame = frame::Frame::ACKMP { space_identifier: space_id,
+                                        ack_delay,
+                                        ranges: pns.recv_pkt_need_ack.clone(),
+                                        ecn_counts: None,
+                                    };
+
+                                    if push_frame_to_pkt!(b, new_frames, frame, left) {
+                                        //TODO: what state updates should be made here?
+                                        if let Some(path_id) = pns_path_id {
+                                            if !self.paths.get(path_id)?.active() {
+                                                pns.ack_elicited = false;
+                                            }
+                                        }
+                                    } else {
+                                        pns.ack_elicited = false;
+                                    }
+
+                                }
+                            }
+
+                        }
+                        wrote_ack_mp = true; //avoid sending ackmps for all paths all the time
+
+                    },
+                    frame::Frame::PathResponse { data: _ } => {
+                        ack_eliciting = true;
+                        in_flight = true;
+                    },
+                    frame::Frame::PathChallenge { data } => {
+                        challenge_data = Some(data.clone());
+                        ack_eliciting = true;
+                        in_flight = true;
+                    },
+                    frame::Frame::NewConnectionId {
+                        seq_num: _,
+                        retire_prior_to: _,
+                        conn_id: _,
+                        reset_token: _,
+                    } => {
+                        ack_eliciting = true;
+                        in_flight = true;
+                        //TODO: complete
+                    },
+                    frame::Frame::HandshakeDone {} => {
+                        self.handshake_done_sent = true;
+                        ack_eliciting = true;
+                        in_flight = true;
+                    },
+                    frame::Frame::MaxStreamsBidi { max: _ } => {
+                        self.streams.update_max_streams_bidi();
+                        ack_eliciting = true;
+                        in_flight = true;
+                    },
+                    frame::Frame::MaxStreamsUni { max: _ } => {
+                        self.streams.update_max_streams_uni();
+                        ack_eliciting = true;
+                        in_flight = true;
+                    },
+                    frame::Frame::DataBlocked { limit: _ } => {
+                        self.blocked_limit = None;
+                        ack_eliciting = true;
+                        in_flight = true;
+                    },
+                    frame::Frame::MaxStreamData { stream_id, max: _ } => {
+                        let stream = match self.streams.get_mut(*stream_id) {
+                            Some(v) => v,
+                            None => {
+                                //TODO:handle error case properly
+                                continue;
+                            },
+                        };
+
+                        let recv_win = stream.recv.window();
+                        stream.recv.update_max_data(now);
+
+                        #[cfg(feature = "qlog")]
+                        qlog_with_type!(QLOG_STREAM_FC_METRICS, self.qlog, q, {
+                            if let Some(mut ev) = stream.recv.maybe_qlog_flow_control() {
+                                ev.stream_id = Some(*stream_id);
+                                let ev_data =
+                                    qlog::events::EventData::StreamFlowControlUpdated(ev);
+                                q.add_event_data_with_instant(ev_data, now).ok();
+                            }
+                        });
+
+                        self.streams.mark_almost_full(*stream_id, false);
+
+                        ack_eliciting = true;
+                        in_flight = true;
+
+                        self.flow_control.ensure_window_lower_bound(
+                            (recv_win as f64 * CONNECTION_WINDOW_FACTOR) as u64,
+                        );
+
+                        self.almost_full = true;
+                    },
+                    frame::Frame::MaxData { max: _ } => {
+                        self.almost_full = false;
+                        self.flow_control.update_max_data(now);
+
+                        #[cfg(feature = "qlog")]
+                        qlog_with_type!(QLOG_CONN_FC_METRICS, self.qlog, q, {
+                            if let Some(mut ev) = self.flow_control.maybe_qlog() {
+                                ev.stream_id = None;
+                                let ev_data = qlog::events::EventData::ConnectionFlowControlUpdated(ev);
+                                q.add_event_data_with_instant(ev_data, now).ok();
+                            }
+                        });
+
+                        ack_eliciting = true;
+                        in_flight = true;
+                    },
+                    frame::Frame::StopSending {
+                        stream_id,
+                        error_code: _,
+                    } => {
+                        self.streams.mark_stopped(*stream_id, false, 0);
+                        ack_eliciting = true;
+                        in_flight = true;
+                    },
+                    frame::Frame::ResetStream {
+                        stream_id,
+                        error_code: _,
+                        final_size: _,
+                    } => {
+                        self.streams.mark_reset(*stream_id, false, 0, 0);
+                        ack_eliciting = true;
+                        in_flight = true;
+                    },
+                    frame::Frame::StreamDataBlocked {
+                        stream_id,
+                        limit: _,
+                    } => {
+                        self.streams.mark_blocked(*stream_id, false, 0);
+                        ack_eliciting = true;
+                        in_flight = true;
+                    },
+                    frame::Frame::RetireConnectionId { seq_num } => {
+                        self.ids.mark_retire_dcid_seq(*seq_num, false);
+                        ack_eliciting = true;
+                        in_flight = true;
+                    },
+                    frame::Frame::PathAbandon {
+                        dcid_seq_num: _,
+                        error_code: _,
+                        reason: _,
+                    } => {
+                        //TODO: verify if next line even works
+                        let pid = match self.paths.path_abandon() {
+                            Some(v) => v,
+                            None => {
+                                continue;
+                            },
+                        };
+                        let _ = self.paths.on_path_abandon_sent(pid, now); //TODO: need to set correct pid from context instead of 1000
+                        ack_eliciting = true;
+                        in_flight = true;
+                    },
+                    frame::Frame::PathStatus {
+                        dcid_seq_num: _,
+                        seq_num: _,
+                        status: _,
+                    } => {
+                        self.paths.on_path_status_sent();
+                        ack_eliciting = true;
+                        in_flight = true;
+                    },
+                    frame::Frame::ConnectionClose {
+                        error_code: _,
+                        frame_type: _,
+                        reason: _,
+                    }
+                    | frame::Frame::ApplicationClose {
+                        error_code: _,
+                        reason: _,
+                    } => {
+                        let path = self.paths.get_mut(send_pid)?;
+                        let pto = path.recovery.pto();
+                        self.draining_timer = Some(now + (pto * 3));
+
+                        ack_eliciting = true;
+                        in_flight = true;
+                    },
+                    frame::Frame::CryptoHeader {
+                        offset: _,
+                        length: _,
+                    }
+                    | frame::Frame::StreamHeader {
+                        stream_id: _,
+                        offset: _,
+                        length: _,
+                        fin: _,
+                    } => {
+                        //TODO: data needs to be put into packet as well!
+                        ack_eliciting = true;
+                        in_flight = true;
+                        has_data = true;
+                    },
+                    frame::Frame::DatagramHeader { length: _ } | frame::Frame::Ping => {
+                        ack_eliciting = true;
+                        in_flight = true;
+                        //TODO: context dependent! dgram_emitted = true;
+                    },
+                    frame::Frame::Padding { len: _ } => {
+                        in_flight = true;
+                    },
+
+                    frame::Frame::Stream {
+                        stream_id: _,
+                        data: _,
+                    }
+                    | frame::Frame::Crypto { data: _ }
+                    | frame::Frame::NewToken { token: _ }
+                    | frame::Frame::StreamsBlockedUni { limit: _ }
+                    | frame::Frame::StreamsBlockedBidi { limit: _ }
+                    | frame::Frame::Datagram { data: _ }
+                    | frame::Frame::OWD { .. } => {
+                        continue;
+                    },
+                }
+            }
+            //we cannot mutate frames during the iteration
+            frames.append(&mut new_frames); //TODO: do they need to be added to the packet??
+        }
+
+        //borrow path again after state updates
+        let path = self.paths.get_mut(send_pid)?;
+
+        //Add ping frame if we do not elicit any acks
+        if !ack_eliciting && (ack_elicit_required || needs_ack_eliciting) && left >= 1 && !is_closing{
+            let frame = frame::Frame::Ping;
+            if push_frame_to_pkt!(b, frames, frame, left) {
+                ack_eliciting = true;
+                in_flight = true;
+            }
+        }
+
+        if ack_eliciting {
+            if multipath && path.recovery.loss_probes[epoch] > 0 {
+                // The loss probes should also be sent on another path in a
+                // multipath setting.
+                path.recovery.lost[epoch].extend_from_slice(frames.as_slice());
+            }
+            path.needs_ack_eliciting = false;
+            path.recovery.loss_probes[epoch] =
+                path.recovery.loss_probes[epoch].saturating_sub(1);
+        }
+
+
+        if frames.is_empty() {
+            //No frames were there to send
+            path.recovery.update_app_limited(false);
+            return Err(Error::Done);
+        }
+
+        // When coalescing a 1-RTT packet, we can't add padding in the UDP
+        // datagram, so use PADDING frames instead.
+        //
+        // This is only needed if
+        // 1) an Initial packet has already been written to the UDP datagram,
+        // as Initial always requires padding.
+        //
+        // 2) this is a probing packet towards an unvalidated peer address.
+        if (has_initial || !path.validated())
+            && pkt_type == packet::Type::Short
+            && left >= 1
+        {
+            let frame = frame::Frame::Padding { len: left };
+
+            if push_frame_to_pkt!(b, frames, frame, left) {
+                in_flight = true;
+            }
+        }
+
+        // Pad payload so that it's always at least 4 bytes.
+        if b.off() - payload_offset < PAYLOAD_MIN_LEN {
+            let payload_len = b.off() - payload_offset;
+
+            let frame = frame::Frame::Padding {
+                len: PAYLOAD_MIN_LEN - payload_len,
+            };
+
+            #[allow(unused_assignments)]
+            if push_frame_to_pkt!(b, frames, frame, left) {
+                in_flight = true;
+            }
+        }
+
+        let payload_len = b.off() - payload_offset;
+
+        // Fill in payload length.
+        if pkt_type != packet::Type::Short {
+            let len = pn_len + payload_len + crypto_overhead;
+
+            let (_, mut payload_with_len) = b.split_at(header_offset)?;
+            payload_with_len
+                .put_varint_with_len(len as u64, PAYLOAD_LENGTH_LEN)?;
+        }
+
+        trace!(
+            "{} tx pkt {} len={} pn={} {}",
+            self.trace_id,
+            hdr_trace.unwrap_or_default(),
+            payload_len,
+            pn,
+            AddrTupleFmt(path.local_addr(), path.peer_addr())
+        );
+
+        #[cfg(feature = "qlog")]
+        let mut qlog_frames: SmallVec<[qlog::events::quic::QuicFrame; 1]> =
+            SmallVec::with_capacity(frames.len());
+
+        for frame in &mut frames {
+            trace!("{} tx frm {:?}", self.trace_id, frame);
+
+            qlog_with_type!(QLOG_PACKET_TX, self.qlog, _q, {
+                qlog_frames.push(frame.to_qlog());
+            });
+        }
+
+        qlog_with_type!(QLOG_PACKET_TX, self.qlog, q, {
+            if let Some(header) = qlog_pkt_hdr {
+                // Qlog packet raw info described at
+                // https://datatracker.ietf.org/doc/html/draft-ietf-quic-qlog-main-schema-00#section-5.1
+                //
+                // `length` includes packet headers and trailers (AEAD tag).
+                let length = payload_len + payload_offset + crypto_overhead;
+                let qlog_raw_info = RawInfo {
+                    length: Some(length as u64),
+                    payload_length: Some(payload_len as u64),
+                    data: None,
+                };
+
+                let send_at_time =
+                    now.duration_since(q.start_time()).as_secs_f32() * 1000.0;
+
+                let ev_data =
+                    EventData::PacketSent(qlog::events::quic::PacketSent {
+                        header,
+                        frames: Some(qlog_frames),
+                        is_coalesced: None,
+                        retry_token: None,
+                        stateless_reset_token: None,
+                        supported_versions: None,
+                        raw: Some(qlog_raw_info),
+                        datagram_id: None,
+                        send_at_time: Some(send_at_time),
+                        trigger: None,
+                    });
+
+                if multipath {
+                    q.add_event_data_with_instant_and_path(
+                        ev_data, now, send_pid,
+                    )
+                    .ok();
+                } else {
+                    q.add_event_data_with_instant(ev_data, now).ok();
+                }
+            }
+        });
+
+        let aead = match crypto_space.crypto_seal {
+            Some(ref v) => v,
+            None => return Err(Error::InvalidState),
+        };
+
+        let written = packet::encrypt_pkt(
+            &mut b,
+            space_id as u32,
+            pn,
+            pn_len,
+            payload_len,
+            payload_offset,
+            None,
+            aead,
+        )?;
+
+        let pkt_num = recovery::SpacedPktNum::new(space_id as u32, pn);
+
+
+        let path = self.paths.get_mut(send_pid)?;
+
+        let sent_pkt = recovery::Sent {
+            pkt_num,
+            frames,
+            time_sent: now,
+            time_acked: None,
+            time_lost: None,
+            size: if ack_eliciting { written } else { 0 },
+            ack_eliciting,
+            in_flight,
+            delivered: 0,
+            delivered_time: now,
+            first_sent_time: now,
+            is_app_limited: false,
+            has_data,
+        };
+
+        if in_flight && is_app_limited {
+            path.recovery.delivery_rate_update_app_limited(true);
+        }
+
+        let pkt_space = self.pkt_num_spaces.spaces.get_mut(epoch, space_id)?;
+        pkt_space.next_pkt_num += 1;
+
+        let handshake_status = recovery::HandshakeStatus {
+            has_handshake_keys: self
+                .pkt_num_spaces
+                .crypto
+                .get(packet::Epoch::Handshake)
+                .has_keys(),
+            peer_verified_address: self.peer_verified_initial_address,
+            completed: self.handshake_completed,
+        };
+
+        path.recovery.on_packet_sent(
+            sent_pkt,
+            epoch,
+            handshake_status,
+            now,
+            &self.trace_id,
+        );
+
+        qlog_with_type!(QLOG_METRICS, self.qlog, q, {
+            for ev_data in path.recovery.maybe_qlog().into_iter() {
+                if multipath {
+                    q.add_event_data_with_instant_and_path(
+                        ev_data, now, send_pid,
+                    )
+                    .ok();
+                } else {
+                    q.add_event_data_with_instant(ev_data, now).ok();
+                }
+            }
+        });
+
+        // Record sent packet size if we probe the path.
+        if let Some(data) = challenge_data {
+            path.add_challenge_sent(data, written, now);
+        }
+
+        self.sent_count += 1;
+        self.sent_bytes += written as u64;
+        path.sent_count += 1;
+        path.sent_bytes += written as u64;
+
+        if self.dgram_send_queue.byte_size() > path.recovery.cwnd_available() {
+            path.recovery.update_app_limited(false);
+        }
+
+        path.max_send_bytes = path.max_send_bytes.saturating_sub(written);
+
+        // On the client, drop initial state after sending an Handshake packet.
+        if !self.is_server && hdr_ty == packet::Type::Handshake {
+            self.drop_epoch_state(packet::Epoch::Initial, now);
+        }
+
+        // (Re)start the idle timer if we are sending the first ack-eliciting
+        // packet since last receiving a packet.
+        if ack_eliciting && !self.ack_eliciting_sent {
+            if let Some(idle_timeout) = self.idle_timeout() {
+                self.idle_timer = Some(now + idle_timeout);
+            }
+        }
+
+        if ack_eliciting {
+            self.ack_eliciting_sent = true;
+        }
+
+        let path = self.paths.get_mut(send_pid)?;
+        let send_info = SendInfo{
+            from: path.local_addr(),
+            to: path.peer_addr(),
+            at: path.recovery.get_packet_send_time(),
+        };
+
+
+        Ok((pkt_type, written, send_info))
+    }
+
+
     /// Returns the size of the send quantum, in bytes.
     ///
     /// This represents the maximum size of a packet burst as determined by the
@@ -9181,6 +10609,7 @@ impl TransportParams {
 #[doc(hidden)]
 pub mod testing {
     use super::*;
+    use crate::scheduler::StreamScheduler;
 
     pub struct Pipe {
         pub client: Connection,
@@ -9389,6 +10818,27 @@ pub mod testing {
             Ok(())
         }
 
+        pub fn advance_scheduled(&mut self) -> Result<()> {
+            let mut client_done = false;
+            let mut server_done = false;
+
+            while !client_done || !server_done {
+                match emit_flight_with_max_buffer_scheduled(&mut self.client, 65535) {
+                    Ok(flight) => process_flight(&mut self.server, flight)?,
+                    Err(Error::Done) => client_done = true,
+                    Err(e) => return Err(e),
+                }
+                match emit_flight_with_max_buffer_scheduled(&mut self.client, 65535) {
+                    Ok(flight) => process_flight(&mut self.client, flight)?,
+                    Err(Error::Done) => server_done = true,
+                    Err(e) => return Err(e),
+                }
+            }
+
+            Ok(())
+        }
+
+
         pub fn client_recv(&mut self, buf: &mut [u8]) -> Result<usize> {
             let server_path = &self.server.paths.get_active().unwrap();
             let info = RecvInfo {
@@ -9517,6 +10967,43 @@ pub mod testing {
             };
 
             flight.push((out, info));
+        }
+
+        if flight.is_empty() {
+            return Err(Error::Done);
+        }
+
+        Ok(flight)
+    }
+
+    pub fn emit_flight_with_max_buffer_scheduled(
+        conn: &mut Connection, out_size: usize
+    ) -> Result<Vec<(Vec<u8>, SendInfo)>> {
+
+        let mut flight = Vec::new();
+        let mut scheduler = scheduler::MinRTT::new();
+        let paths = conn.get_all_usable_paths();
+        let _ = scheduler.derive_scheduling_decision(conn, std::time::Instant::now());
+
+        for (pid, _, _) in paths {
+            loop {
+                let mut out = vec![0u8; out_size];
+                let now = std::time::Instant::now();
+
+                let info = match conn.get_packet_for_path(&mut out, pid, false, now) {
+                    Ok((_, len, info)) => {
+                        out.truncate(len);
+                        info
+                    },
+
+                    Err(Error::Done) => break,
+
+                    Err(e) => return Err(e),
+                };
+
+                flight.push((out, info));
+
+            }
         }
 
         if flight.is_empty() {
@@ -9694,6 +11181,8 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::scheduler::StreamScheduler;
 
     #[test]
     fn transport_params() {
@@ -10291,6 +11780,48 @@ mod tests {
         let server_sent = flight.iter().fold(0, |out, p| out + p.0.len());
 
         assert_eq!(server_sent, client_sent * MAX_AMPLIFICATION_FACTOR);
+    }
+
+    #[test]
+    fn stream_scheduling_can_send()  {
+        const DATA_LEN : usize = 1000;
+        let mut data_to_send = [0; DATA_LEN];
+        let mut data_to_recv = [0; DATA_LEN];
+        let sid = 0;
+        rand::rand_bytes(&mut data_to_send);
+
+        let mut pipe = testing::Pipe::new().unwrap();
+        let mut scheduler = scheduler::MinRTT::new();
+
+        assert_eq!(pipe.handshake(), Ok(()));
+
+        let mut written_akk = 0;
+
+        loop {
+            let written = match pipe.client.stream_send(sid, &data_to_send[written_akk..], true) {
+                Ok(written) => written,
+                Err(Error::Done) => break,
+                Err(e) =>  panic!("Error while passing data to stream: {:?}", e),
+            };
+            let fin = pipe.client.stream_finished(sid);
+
+            let _ = scheduler.derive_scheduling_decision(&mut pipe.client, std::time::Instant::now());
+
+            assert_eq!(pipe.advance_scheduled(), Ok(()));
+
+            assert!(!pipe.server.stream_finished(sid), "stream is apparently finished after writing this much data: {}", written_akk);
+
+
+            let mut r = pipe.server.readable();
+            assert_eq!(r.next(), Some(sid));
+            assert_eq!(r.next(), None);
+
+            assert_eq!(pipe.server.stream_recv(sid, &mut data_to_recv[written_akk..]), Ok((written, fin)));
+
+            written_akk += written;
+            assert_eq!(&data_to_recv[..written_akk], &data_to_send[..written_akk]);
+        }
+        assert!(pipe.server.stream_finished(sid));
     }
 
     #[test]
@@ -17361,6 +18892,52 @@ mod tests {
         let pipe = pipe_with_exchanged_cids(&mut config, 0, 16, 1);
 
         assert_eq!(pipe.client.is_multipath_enabled(), false);
+    }
+
+    #[test]
+    fn multipath_scheduled() {
+        let mut config = Config::new(crate::PROTOCOL_VERSION).unwrap();
+        config.load_cert_chain_from_pem_file("examples/cert.crt").unwrap();
+        config.load_priv_key_from_pem_file("examples/cert.key").unwrap();
+        config.set_application_protos(&[b"proto1", b"proto2"]).unwrap();
+        config.verify_peer(false);
+        config.set_active_connection_id_limit(3);
+        config.set_initial_max_data(100000);
+        config.set_initial_max_stream_data_bidi_local(100000);
+        config.set_initial_max_stream_data_bidi_remote(100000);
+        config.set_initial_max_streams_bidi(2);
+        // To test with enabled datagrams.
+        config.enable_dgram(true, 10, 10);
+        config.set_multipath(true);
+
+        let mut pipe = pipe_with_exchanged_cids(&mut config, 16, 16, 1);
+
+        assert_eq!(pipe.client.is_multipath_enabled(), true);
+        assert_eq!(pipe.server.is_multipath_enabled(), true);
+
+        let _client_addr = testing::Pipe::client_addr();
+        let server_addr = testing::Pipe::server_addr();
+        let client_addr_2 = "127.0.0.1:5678".parse().unwrap();
+
+        let _cid_c2s_0 = pipe.client.destination_id().into_owned();
+        let _cid_s2c_0 = pipe.server.destination_id().into_owned();
+
+        assert_eq!(pipe.client.probe_path(client_addr_2, server_addr), Ok(1));
+        assert_eq!(pipe.advance(), Ok(()));
+        assert_eq!(
+            pipe.client.path_event_next(),
+            Some(PathEvent::Validated(client_addr_2, server_addr))
+        );
+        assert_eq!(pipe.client.path_event_next(), None);
+        assert_eq!(
+            pipe.server.path_event_next(),
+            Some(PathEvent::New(server_addr, client_addr_2))
+        );
+        assert_eq!(
+            pipe.server.path_event_next(),
+            Some(PathEvent::Validated(server_addr, client_addr_2))
+        );
+        assert_eq!(pipe.server.path_event_next(), None);
     }
 }
 
