@@ -24,6 +24,7 @@
 // NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 // SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+use core::fmt;
 use std::time;
 
 use std::collections::BTreeMap;
@@ -39,6 +40,8 @@ use crate::Result;
 
 use crate::recovery;
 use crate::recovery::HandshakeStatus;
+
+use crate::frame::Frame;
 
 /// The different states of the path validation.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -57,6 +60,44 @@ pub enum PathValidationState {
 
     /// The path has been validated.
     Validated,
+}
+
+/// used for scheduling stream data
+#[derive(Clone)]
+pub enum StreamData {
+    /// to use emit method for a given Stream ID
+    Stream {
+        sid: usize,
+        len: usize,
+    }, //NOTE: possibly change sid to SendBuf Struct/StreamStruct
+    //reference
+    Crypto { len: usize },
+
+    Dgram { num: usize },
+
+    /// to take data from the given RangeBuffer
+    DupStream {
+        buf: crate::stream::RangeBuf,
+        sid: usize,
+    },
+    StreamOff {
+        sid: u64,
+        off: u64,
+        len: usize,
+
+    }
+}
+
+impl fmt::Debug for StreamData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StreamData::Stream { sid, len } => f.debug_struct("Stream").field("sid", sid).field("len", len).finish(),
+            StreamData::DupStream { buf, sid } => f.debug_struct("DupStream").field("sid", sid).field("buf", buf).finish(),
+            StreamData::Crypto { len } => f.debug_struct("Crypto").field("len", len).finish(),
+            StreamData::Dgram { num } => f.debug_struct("Dgram").field("num", num).finish(),
+            StreamData::StreamOff { sid, off, len } => f.debug_struct("StreamOff").field("sid", sid).field("off", off).field("len", len).finish(),
+        }
+    }
 }
 
 impl PathValidationState {
@@ -138,6 +179,14 @@ impl From<u64> for PathStatus {
             u => PathStatus::Unknown(u),
         }
     }
+}
+
+///
+#[derive(Debug)]
+struct PathStreamItem {
+    stream: usize,
+    offset: usize,
+    range: Option<crate::ranges::RangeSet>,
 }
 
 /// A path-specific event.
@@ -284,6 +333,10 @@ pub struct Path {
     pub owd_peer_reports: Option<Vec<u64>>,
 
     owd_phase_shift: Option<time::Duration>,
+
+    pub stream_sched_buf: Option<VecDeque<StreamData>>,
+
+    pub frame_sched_buf: Option<VecDeque<Frame>>,
 }
 
 impl Path {
@@ -333,6 +386,8 @@ impl Path {
             expected_path_status_seq_num: 0,
             owd_peer_reports: None,
             owd_phase_shift: None,
+            stream_sched_buf: Some(VecDeque::new()),
+            frame_sched_buf: Some(VecDeque::new()),
         }
     }
 
