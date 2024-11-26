@@ -13,8 +13,8 @@ use crate::{
 };
 
 use super::{
-    ControlFrameConstructor, MultipathScheduler, SchedulingDecisions,
-    StreamScheduler,
+    ControlFrameConstructor, PacketScheduler, SchedulingDecisions,
+    FrameScheduler,
 };
 
 /// Default MinRTT scheduler
@@ -127,7 +127,7 @@ impl BestPath {
     }
 }
 
-impl MultipathScheduler for BestPath {
+impl PacketScheduler for BestPath {
     fn get_best_path<'a>(
         &mut self, conn: &'a mut Connection,
     ) -> Option<(SocketAddr, SocketAddr, SendInstructions)> {

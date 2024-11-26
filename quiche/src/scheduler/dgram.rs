@@ -12,8 +12,8 @@ use crate::{
 };
 
 use super::{
-    ControlFrameConstructor, MultipathScheduler, SchedulingDecisions,
-    StreamScheduler,
+    ControlFrameConstructor, PacketScheduler, SchedulingDecisions,
+    FrameScheduler,
 };
 
 #[derive(Debug, Default)]
@@ -45,7 +45,7 @@ impl DgramScheduler {
     }
 }
 
-impl StreamScheduler for DgramScheduler {
+impl FrameScheduler for DgramScheduler {
     fn derive_scheduling_decision(
         &mut self, conn: &mut Connection, _now: time::Instant,
     ) -> crate::Result<()> {

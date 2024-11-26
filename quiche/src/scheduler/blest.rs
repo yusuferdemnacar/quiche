@@ -12,8 +12,8 @@ use crate::{
 };
 
 use super::{
-    ControlFrameConstructor, MultipathScheduler, SchedulingDecisions,
-    StreamScheduler,
+    ControlFrameConstructor, PacketScheduler, SchedulingDecisions,
+    FrameScheduler,
 };
 
 /// The blest scheduler
@@ -74,7 +74,7 @@ impl Blest {
     }
 }
 
-impl MultipathScheduler for Blest {
+impl PacketScheduler for Blest {
     fn get_best_path<'a>(
         &mut self, conn: &'a mut Connection,
     ) -> Option<(SocketAddr, SocketAddr, SendInstructions)> {

@@ -12,8 +12,7 @@ use crate::{
 };
 
 use super::{
-    ControlFrameConstructor, MultipathScheduler, SchedulingDecisions,
-    StreamScheduler,
+    ControlFrameConstructor, FrameScheduler, PacketScheduler, SchedulerFn, SchedulingDecisions
 };
 
 /// Default MinRTT scheduler
@@ -100,7 +99,7 @@ impl MinRTT {
     }
 }
 
-impl MultipathScheduler for MinRTT {
+impl PacketScheduler for MinRTT {
     fn get_best_path<'a>(
         &mut self, conn: &'a mut Connection,
     ) -> Option<(SocketAddr, SocketAddr, SendInstructions)> {
@@ -171,7 +170,7 @@ impl MultipathScheduler for MinRTT {
     }
 }
 
-impl StreamScheduler for MinRTT {
+impl FrameScheduler for MinRTT {
     fn derive_scheduling_decision(
         &mut self, conn: &mut Connection, _now: time::Instant,
     ) -> crate::Result<()> {
@@ -185,12 +184,17 @@ impl StreamScheduler for MinRTT {
 
         let mut cf_generator = ControlFrameConstructor::new(conn);
 
+        super::process_lost_frames(conn, packet::Epoch::Application);
+
         for (pid, mut cwnd, _) in ordered_paths {
-            cf_generator.switch_path(); //Reset all path-related fields
+            cf_generator.switch_path(); // Reset all path-related fields
 
             //TODO: for some reason we are stuck in the handshake epoch
             let pkt_type = conn.write_pkt_type(pid)?;
             let epoch = pkt_type.to_epoch()?;
+            if pkt_type != packet::Type::Short || epoch != packet::Epoch::Application {
+                debug!("MinRTT called for pkt_type {pkt_type:?} and epoch {epoch:?}");
+            }
 
             if pkt_type != packet::Type::Short {
                 //Only schedule on paths where we send 1-RTT packets; until then multipath is not enabled and we do not need to schedule anything!
@@ -199,7 +203,7 @@ impl StreamScheduler for MinRTT {
 
             //Process Lost Frames
             //TODO: does this need to be done on all paths?? What about the epoch?
-            super::process_lost_frames(conn, epoch);
+            // super::process_lost_frames(conn, epoch);
 
             let is_closing = conn.local_error().is_some();
             let path = conn.paths.get_mut(pid).expect(
@@ -224,6 +228,7 @@ impl StreamScheduler for MinRTT {
 
                     frame_sched_buf.push_back(frame);
                 } else {
+                    // TODO: use continue?
                     break;
                 }
             }
@@ -243,6 +248,7 @@ impl StreamScheduler for MinRTT {
                 let len = frame::MAX_CRYPTO_OVERHEAD; //TODO: change to something that makes sense
                 let frame = StreamData::Crypto { len };
                 stream_sched_buf.push_back(frame);
+                debug!("Pushed crypto frame");
             }
 
             //Push DGRAM Frames
@@ -250,10 +256,8 @@ impl StreamScheduler for MinRTT {
             let dgrams_to_emit = max_dgram_len.is_some();
             let stream_to_emit = conn.streams.has_flushable();
 
-            let do_dgram = dgrams_to_emit && (conn.emit_dgram || !stream_to_emit); //TODO: think
-                                                                                   //about when to
-                                                                                   //send datagrams
-
+            //TODO: think //about when to //send datagrams
+            let do_dgram = dgrams_to_emit && (conn.emit_dgram || !stream_to_emit);
             if do_dgram && path_active && !is_closing {
                 let num = conn.dgram_send_queue.len();
                 let frame = StreamData::Dgram { num };
@@ -355,3 +359,19 @@ impl StreamScheduler for MinRTT {
         Ok(())
     }
 }
+
+fn get_best_path(
+    conn: &mut Connection,
+) -> Option<(SocketAddr, SocketAddr, SendInstructions)> {
+    None
+}
+
+pub fn derive_scheduling_decision(
+    conn: &mut Connection, _now: time::Instant,
+) -> crate::Result<()> {
+    Ok(())
+}
+
+pub static MINRTT_PACKET: SchedulerFn = SchedulerFn::Packet(get_best_path);
+
+pub static MINRTT_FRAME: SchedulerFn = SchedulerFn::Frame(derive_scheduling_decision);

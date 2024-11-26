@@ -23,7 +23,7 @@ use std::time::Instant;
 pub type SchedulingDecisions = [u64; 3];
 
 /// "Legacy" scheduling interface
-pub trait MultipathScheduler: Debug {
+pub trait PacketScheduler: Debug + Send + Sync {
     ///
     fn get_best_path<'a>(
         &mut self, conn: &'a mut Connection,
@@ -131,7 +131,7 @@ fn resolve_pid<'a>(
 }
 
 /// New scheduling interface
-pub trait StreamScheduler: Debug {
+pub trait FrameScheduler: Debug + Send + Sync {
     ///
     fn derive_scheduling_decision(
         &mut self, _conn: &mut Connection, _now: time::Instant,
@@ -688,8 +688,182 @@ impl ControlFrameConstructor {
     }
 }
 
+/// Available multipath packet schedulers.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum PacketSchedulerAlgo {
+    /// MinRTT Packet Scheduler
+    MinRTT     = 0,
+    /// RoundRobin Packet Scheduler
+    RoundRobin    = 1,
+}
+
+impl std::str::FromStr for PacketSchedulerAlgo {
+    type Err = crate::Error;
+    fn from_str(name: &str) -> std::result::Result<Self, Self::Err> {
+        use PacketSchedulerAlgo::*;
+        match name {
+            "minrtt" => Ok(MinRTT),
+            "roundrobin" => Ok(RoundRobin),
+            _ => Err(crate::Error::MultipathScheduler),
+        }
+    }
+}
+
+impl std::fmt::Display for PacketSchedulerAlgo {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        use PacketSchedulerAlgo::*;
+        match self {
+            MinRTT => write!(f, "MinRTT"),
+            RoundRobin => write!(f, "RoundRobin"),
+        }
+    }
+}
+
+impl Into<Box<dyn PacketScheduler + Send + Sync>> for PacketSchedulerAlgo {
+    fn into(self) -> Box<dyn PacketScheduler + Send + Sync> {
+        match self {
+            PacketSchedulerAlgo::MinRTT => Box::new(minrtt::MinRTT::new()),
+            PacketSchedulerAlgo::RoundRobin => Box::new(roundrobin::RoundRobin::new()),
+        }
+    }
+}
+
+/// Available multipath frame schedulers.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum FrameSchedulerAlgo {
+    /// MinRTT frame scheduler
+    MinRTT     = 0,
+}
+
+impl std::str::FromStr for FrameSchedulerAlgo {
+    type Err = crate::Error;
+    fn from_str(name: &str) -> std::result::Result<Self, Self::Err> {
+        use FrameSchedulerAlgo::*;
+        match name {
+            "minrtt" => Ok(MinRTT),
+            _ => Err(crate::Error::MultipathScheduler),
+        }
+    }
+}
+
+impl std::fmt::Display for FrameSchedulerAlgo {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        use FrameSchedulerAlgo::*;
+        match self {
+            MinRTT => write!(f, "MinRTT"),
+        }
+    }
+}
+
+// impl Into<Box<dyn FrameScheduler + Send + Sync>> for FrameSchedulerAlgo {
+//     fn into(self) -> Box<dyn FrameScheduler + Send + Sync> {
+//         match self {
+//             FrameSchedulerAlgo::MinRTT => Box::new(minrtt::MinRTT::new()),
+//         }
+//     }
+// }
+
+/// Select usage of a packet or a frame multipath scheduler.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum SchedulerAlgo {
+    /// Use a packet multipath scheduler
+    PacketScheduler(PacketSchedulerAlgo),
+    /// Use a frame multipath scheduler
+    FrameScheduler(FrameSchedulerAlgo)
+}
+
+impl Default for SchedulerAlgo {
+    fn default() -> Self {
+        SchedulerAlgo::PacketScheduler(PacketSchedulerAlgo::MinRTT)
+    }
+}
+
+// impl Into<SchedulerFn> for SchedulerAlgo {
+//     fn into(self) -> SchedulerFn {
+//         match self {
+//             SchedulerAlgo::PacketScheduler(algo) =>
+//                 SchedulerFn::Packet(algo.into()),
+//             SchedulerAlgo::FrameScheduler(algo) =>
+//                 SchedulerFn::Frame(algo.into()),
+//         } 
+//     }
+// }
+
+#[derive(Debug)]
+/// A instantiated multipath scheduler.
+pub enum SchedulerEnum {
+    /// A packet multipath scheduler
+    Packet(Box<dyn PacketScheduler + Send + Sync>),
+    /// A frame multipath scheduler
+    Frame(Box<dyn FrameScheduler + Send + Sync>),
+}
+
+pub struct Scheduler {
+    algo: SchedulerAlgo,
+    sched_fn: &'static SchedulerFn,
+}
+
+impl Scheduler {
+    pub fn new_with_algo(algo: SchedulerAlgo) -> Scheduler {
+        Scheduler {
+            algo,
+            sched_fn: algo.into(),
+        }
+    }
+
+    /// Get the packet scheduler if in use
+    pub fn packet_scheduler(&self) -> Option<&Box<dyn scheduler::PacketScheduler + Send + Sync>> {
+        if let scheduler::Scheduler::Packet(scheduler) = &self.scheduler {
+            Some(scheduler)
+        } else {
+            None
+        }
+    }
+
+    pub fn packet_scheduler_mut(&mut self) -> Option<&mut Box<dyn scheduler::PacketScheduler + Send + Sync>> {
+        if let scheduler::Scheduler::Packet(scheduler) = &mut self.scheduler {
+            Some(scheduler)
+        } else {
+            None
+        }
+    }
+}
+
+enum SchedulerFn {
+    Packet(fn(conn: &mut Connection) -> Option<(SocketAddr, SocketAddr, SendInstructions)>),
+    Frame(fn(conn: &mut Connection, now: time::Instant) -> Result<()>),
+}
+
+impl From<SchedulerAlgo> for &'static SchedulerFn {
+    fn from(algo: SchedulerAlgo) -> Self {
+        match algo {
+            SchedulerAlgo::PacketScheduler(algo) => algo.into(),
+            SchedulerAlgo::FrameScheduler(algo) => algo.into(),
+        } 
+    }
+}
+
+impl From<PacketSchedulerAlgo> for &'static SchedulerFn {
+    fn from(algo: PacketSchedulerAlgo) -> Self {
+        match algo {
+            PacketSchedulerAlgo::MinRTT => &minrtt::MINRTT_PACKET,
+            PacketSchedulerAlgo::RoundRobin => todo!(),
+        }
+    }
+}
+
+impl From<FrameSchedulerAlgo> for &'static SchedulerFn {
+    fn from(algo: FrameSchedulerAlgo) -> Self {
+        match algo {
+            FrameSchedulerAlgo::MinRTT => &minrtt::MINRTT_FRAME,
+        }
+    }
+}
+
 mod bestpath;
+pub use bestpath::BestPath;
 mod blest;
+pub use blest::Blest;
 mod dgram;
 
 mod minrtt;
@@ -697,6 +871,7 @@ pub use minrtt::MinRTT;
 
 mod redundant;
 mod roundrobin;
+pub use roundrobin::RoundRobin;
 
 #[cfg(test)]
 mod tests {}

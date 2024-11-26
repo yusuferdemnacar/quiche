@@ -567,6 +567,9 @@ pub enum Error {
 
     /// Compliance error with the multipath extensions.
     MultiPathViolation,
+
+    /// Error in the multipath scheduler.
+    MultipathScheduler,
 }
 
 impl Error {
@@ -733,6 +736,8 @@ pub struct Config {
 
     /// The flow control configuration.
     pub flow_control_config: flowcontrol::FlowControlConfig,
+
+    scheduler_algo: scheduler::SchedulerAlgo,
 }
 
 impl std::fmt::Debug for Config {
@@ -817,6 +822,7 @@ impl Config {
             disable_dcid_reuse: false,
 
             flow_control_config: FlowControlConfig::default(),
+            scheduler_algo: scheduler::SchedulerAlgo::default(),
         })
     }
 
@@ -1153,6 +1159,14 @@ impl Config {
     pub fn set_multipath(&mut self, v: bool) {
         self.local_transport_params.enable_multipath =
             if v { Some(1) } else { None };
+    }
+
+    /// Sets the `enable_multipath` transport parameter, negotiating the usage
+    /// of the multipath extension over this connection.
+    ///
+    /// The default value is `false`.
+    pub fn set_multipath_scheduler(&mut self, v: scheduler::SchedulerAlgo) {
+        self.scheduler_algo = v;
     }
 
     /// Sets the congestion control algorithm used by string.
@@ -1492,6 +1506,9 @@ pub struct Connection {
 
     // The Instant at the creation of this connection. Used for OWD frames.
     created_at: std::time::Instant,
+
+    /// The selected multipath scheduler
+    pub scheduler: scheduler::Scheduler,
 }
 
 /// Creates a new server-side connection.
@@ -1990,6 +2007,8 @@ impl Connection {
             dcid_seq_to_abandon: VecDeque::new(),
 
             created_at: time::Instant::now(),
+
+            scheduler: scheduler::Scheduler::new_with_algo(config.scheduler_algo),
         };
 
         // Don't support multipath with zero-length CIDs.
@@ -5514,7 +5533,7 @@ impl Connection {
             //Add stream data from Data queue
 
             //TODO: move and integrate somewhere where it makes sense!
-            let mut dgram_emitted = false;
+            let mut _dgram_emitted = false;
 
             //TODO: find better loop condition: rewrite to while let and integrate checks if enough
             //space is left in the body
@@ -5605,7 +5624,7 @@ impl Connection {
                                             if push_frame_to_pkt!(b, frames, frame, left) {
                                                 ack_eliciting = true; //DGRAMs are still ack_eliciting according to the RFC
                                                 in_flight = true;
-                                                dgram_emitted = true;
+                                                _dgram_emitted = true;
                                             }
 
                                             if num > 1 {
@@ -10609,7 +10628,7 @@ impl TransportParams {
 #[doc(hidden)]
 pub mod testing {
     use super::*;
-    use crate::scheduler::StreamScheduler;
+    use crate::scheduler::FrameScheduler;
 
     pub struct Pipe {
         pub client: Connection,
@@ -11182,7 +11201,7 @@ pub mod testing {
 mod tests {
     use super::*;
 
-    use crate::scheduler::StreamScheduler;
+    use crate::scheduler::FrameScheduler;
 
     #[test]
     fn transport_params() {

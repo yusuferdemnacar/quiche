@@ -12,15 +12,15 @@ use crate::{
 };
 
 use super::{
-    ControlFrameConstructor, MultipathScheduler, SchedulingDecisions,
-    StreamScheduler,
+    ControlFrameConstructor, PacketScheduler, SchedulingDecisions,
+    FrameScheduler,
 };
 
 ///
 #[derive(Debug, Default)]
 pub struct DupScheduler {}
 
-impl StreamScheduler for DupScheduler {
+impl FrameScheduler for DupScheduler {
     fn derive_scheduling_decision(
         &mut self, conn: &mut Connection, _now: time::Instant,
     ) -> crate::Result<()> {

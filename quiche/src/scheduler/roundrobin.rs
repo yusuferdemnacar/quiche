@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 
 use crate::{Connection, PathStatus, SendInstructions};
 
-use super::{MultipathScheduler, SchedulingDecisions};
+use super::{PacketScheduler, SchedulingDecisions};
 
 #[derive(Debug)]
 /// Round robin multipath scheduler
@@ -117,7 +117,7 @@ impl RoundRobin {
     }
 }
 
-impl MultipathScheduler for RoundRobin {
+impl PacketScheduler for RoundRobin {
     fn get_best_path<'a>(
         &mut self, conn: &'a mut Connection,
     ) -> Option<(SocketAddr, SocketAddr, SendInstructions)> {
