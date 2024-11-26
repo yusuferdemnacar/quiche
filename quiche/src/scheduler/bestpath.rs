@@ -13,8 +13,7 @@ use crate::{
 };
 
 use super::{
-    ControlFrameConstructor, PacketScheduler, SchedulingDecisions,
-    FrameScheduler,
+    ControlFrameConstructor, FrameScheduler, PacketScheduler, SchedulingDecisions,
 };
 
 /// Default MinRTT scheduler

@@ -692,9 +692,9 @@ impl ControlFrameConstructor {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum PacketSchedulerAlgo {
     /// MinRTT Packet Scheduler
-    MinRTT     = 0,
+    MinRTT = 0,
     /// RoundRobin Packet Scheduler
-    RoundRobin    = 1,
+    RoundRobin = 1,
 }
 
 impl std::str::FromStr for PacketSchedulerAlgo {
@@ -719,20 +719,11 @@ impl std::fmt::Display for PacketSchedulerAlgo {
     }
 }
 
-impl Into<Box<dyn PacketScheduler + Send + Sync>> for PacketSchedulerAlgo {
-    fn into(self) -> Box<dyn PacketScheduler + Send + Sync> {
-        match self {
-            PacketSchedulerAlgo::MinRTT => Box::new(minrtt::MinRTT::new()),
-            PacketSchedulerAlgo::RoundRobin => Box::new(roundrobin::RoundRobin::new()),
-        }
-    }
-}
-
 /// Available multipath frame schedulers.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum FrameSchedulerAlgo {
     /// MinRTT frame scheduler
-    MinRTT     = 0,
+    MinRTT = 0,
 }
 
 impl std::str::FromStr for FrameSchedulerAlgo {
@@ -755,21 +746,13 @@ impl std::fmt::Display for FrameSchedulerAlgo {
     }
 }
 
-// impl Into<Box<dyn FrameScheduler + Send + Sync>> for FrameSchedulerAlgo {
-//     fn into(self) -> Box<dyn FrameScheduler + Send + Sync> {
-//         match self {
-//             FrameSchedulerAlgo::MinRTT => Box::new(minrtt::MinRTT::new()),
-//         }
-//     }
-// }
-
 /// Select usage of a packet or a frame multipath scheduler.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum SchedulerAlgo {
     /// Use a packet multipath scheduler
     PacketScheduler(PacketSchedulerAlgo),
     /// Use a frame multipath scheduler
-    FrameScheduler(FrameSchedulerAlgo)
+    FrameScheduler(FrameSchedulerAlgo),
 }
 
 impl Default for SchedulerAlgo {
@@ -778,59 +761,52 @@ impl Default for SchedulerAlgo {
     }
 }
 
-// impl Into<SchedulerFn> for SchedulerAlgo {
-//     fn into(self) -> SchedulerFn {
-//         match self {
-//             SchedulerAlgo::PacketScheduler(algo) =>
-//                 SchedulerFn::Packet(algo.into()),
-//             SchedulerAlgo::FrameScheduler(algo) =>
-//                 SchedulerFn::Frame(algo.into()),
-//         } 
-//     }
-// }
-
-#[derive(Debug)]
-/// A instantiated multipath scheduler.
-pub enum SchedulerEnum {
-    /// A packet multipath scheduler
-    Packet(Box<dyn PacketScheduler + Send + Sync>),
-    /// A frame multipath scheduler
-    Frame(Box<dyn FrameScheduler + Send + Sync>),
-}
-
+/// The multipath scheduler
 pub struct Scheduler {
-    algo: SchedulerAlgo,
-    sched_fn: &'static SchedulerFn,
+    // algo: SchedulerAlgo,
+    pub(crate) sched_fn: &'static SchedulerFn,
+
+    rr_state: roundrobin::State,
 }
 
 impl Scheduler {
+    /// New multipath scheduler with algorithm
     pub fn new_with_algo(algo: SchedulerAlgo) -> Scheduler {
         Scheduler {
-            algo,
+            // algo,
             sched_fn: algo.into(),
+            rr_state: roundrobin::State::default(),
         }
     }
 
-    /// Get the packet scheduler if in use
-    pub fn packet_scheduler(&self) -> Option<&Box<dyn scheduler::PacketScheduler + Send + Sync>> {
-        if let scheduler::Scheduler::Packet(scheduler) = &self.scheduler {
-            Some(scheduler)
+    /// A packet multipath scheduler algorithm is in use
+    pub fn is_packet_algo(&self) -> bool {
+        if let SchedulerFn::Packet(_) = self.sched_fn {
+            true
         } else {
-            None
+            false
         }
     }
 
-    pub fn packet_scheduler_mut(&mut self) -> Option<&mut Box<dyn scheduler::PacketScheduler + Send + Sync>> {
-        if let scheduler::Scheduler::Packet(scheduler) = &mut self.scheduler {
-            Some(scheduler)
+    /// A frame multipath scheduler algorithm is in use
+    pub fn is_frame_algo(&self) -> bool {
+        if let SchedulerFn::Frame(_) = self.sched_fn {
+            true
         } else {
-            None
+            false
         }
     }
 }
 
-enum SchedulerFn {
-    Packet(fn(conn: &mut Connection) -> Option<(SocketAddr, SocketAddr, SendInstructions)>),
+/// The scheduler function in use
+pub enum SchedulerFn {
+    /// A packet scheduler
+    Packet(
+        fn(
+            conn: &mut Connection,
+        ) -> Option<(SocketAddr, SocketAddr, SendInstructions)>,
+    ),
+    /// A frame scheduler
     Frame(fn(conn: &mut Connection, now: time::Instant) -> Result<()>),
 }
 
@@ -839,7 +815,7 @@ impl From<SchedulerAlgo> for &'static SchedulerFn {
         match algo {
             SchedulerAlgo::PacketScheduler(algo) => algo.into(),
             SchedulerAlgo::FrameScheduler(algo) => algo.into(),
-        } 
+        }
     }
 }
 
@@ -847,7 +823,7 @@ impl From<PacketSchedulerAlgo> for &'static SchedulerFn {
     fn from(algo: PacketSchedulerAlgo) -> Self {
         match algo {
             PacketSchedulerAlgo::MinRTT => &minrtt::MINRTT_PACKET,
-            PacketSchedulerAlgo::RoundRobin => todo!(),
+            PacketSchedulerAlgo::RoundRobin => &roundrobin::ROUNDROBIN_PACKET,
         }
     }
 }
@@ -860,18 +836,12 @@ impl From<FrameSchedulerAlgo> for &'static SchedulerFn {
     }
 }
 
-mod bestpath;
-pub use bestpath::BestPath;
-mod blest;
-pub use blest::Blest;
-mod dgram;
-
+// mod bestpath;
+// mod blest;
+// mod dgram;
 mod minrtt;
-pub use minrtt::MinRTT;
-
-mod redundant;
+// mod redundant;
 mod roundrobin;
-pub use roundrobin::RoundRobin;
 
 #[cfg(test)]
 mod tests {}
