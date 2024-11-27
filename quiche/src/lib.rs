@@ -5531,7 +5531,6 @@ impl Connection {
                 //NOTE: cloning is inefficient here; add check if packet has enough space left before
                 //cloning a copy/don't push and break
                 if push_frame_to_pkt!(b, frames, frame.clone(), left) {
-                    trace!("[pid={send_pid}] Pushed {frame:?}");
                     // State is updated later on by iterating over frames list
                 } else {
                     // packet is full
@@ -5552,11 +5551,11 @@ impl Connection {
             //TODO: find better loop condition: rewrite to while let and integrate checks if enough
             //space is left in the body
             // let mut stream_items = stream_queue.len();
-            let stream_items = -1;
+            // let stream_items = -1;
 
-            trace!("[pid={send_pid}] begin: stream_queue={} left={left}", stream_queue.len());
-            while let Some(data) = stream_queue.pop_front() {
-                trace!("[pid={send_pid}] stream_queue={}, data={data:?}, left={left}", stream_queue.len());
+            // trace!("[pid={send_pid}] begin: stream_queue={} left={left}", stream_queue.len());
+            'outer: while let Some(data) = stream_queue.pop_front() {
+                // trace!("[pid={send_pid}] stream_queue={}, data={data:?}, left={left}", stream_queue.len());
                 if left == 0 {
                     break;
                 }
@@ -5609,65 +5608,67 @@ impl Connection {
                                 ack_eliciting = true;
                                 in_flight = true;
                                 has_data = true;
+                            } else {
+                                let frame = StreamData::Crypto { len };
+                                trace!("Failed to push {frame:?}");
+                                stream_queue.push_front(frame);
+                                break 'outer;
                             }
                         }
                     },
 
                     //TODO: understand and correct left> condition
                     StreamData::Dgram { num } if send_data && left > frame::MAX_DGRAM_OVERHEAD => {
-
                         if let Some(max_dgram_payload) = max_dgram_len {
+                            let mut num = num;
                             while let Some(len) = self.dgram_send_queue.peek_front_len() {
+                                if num == 0 {
+                                    break;
+                                }
 
                                 let hdr_off = b.off();
                                 let hdr_len = 1 + 2;
 
                                 if (hdr_len + len) <= left {
-                                    match self.dgram_send_queue.pop() {
-                                        Some(data) => {
-                                            let (mut dgram_hdr, mut dgram_payload) = b.split_at(hdr_off + hdr_len,)?;
+                                    let data = self.dgram_send_queue.pop().expect("peek_front_len returned Some");
+                                    let (mut dgram_hdr, mut dgram_payload) = b.split_at(hdr_off + hdr_len,)?;
 
-                                            dgram_payload.as_mut()[..len]
-                                                .copy_from_slice(&data);
+                                    dgram_payload.as_mut()[..len]
+                                        .copy_from_slice(&data);
 
-                                            dgram_hdr.skip(hdr_off)?;
+                                    dgram_hdr.skip(hdr_off)?;
 
-                                            frame::encode_dgram_header(len as u64, &mut dgram_hdr)?;
+                                    frame::encode_dgram_header(len as u64, &mut dgram_hdr)?;
 
-                                            b.skip(hdr_len + len)?;
+                                    b.skip(hdr_len + len)?;
 
-                                            let frame = frame::Frame::DatagramHeader { length: len };
+                                    let frame = frame::Frame::DatagramHeader { length: len };
 
-                                            if push_frame_to_pkt!(b, frames, frame, left) {
-                                                ack_eliciting = true; //DGRAMs are still ack_eliciting according to the RFC
-                                                in_flight = true;
-                                                _dgram_emitted = true;
-                                            }
-
-                                            if num > 1 {
-                                                stream_queue.push_front(
-                                                    StreamData::Dgram {
-                                                        num: num - 1,
-                                                    },
-                                                );
-                                            }
-                                        },
-                                        None => continue,
-                                    };
-                                } else if len > max_dgram_payload {
-                                    self.dgram_send_queue.pop();
-                                    if num > 1 {
-                                        stream_queue.push_front(StreamData::Dgram {num: num - 1});
-
-
-                                        // TODO: reenable
-                                        // stream_items += 1;
+                                    if push_frame_to_pkt!(b, frames, frame, left) {
+                                        ack_eliciting = true;
+                                        in_flight = true;
+                                        _dgram_emitted = true;
+                                    } else {
+                                        let frame = StreamData::Dgram { num };
+                                        warn!("Failed to push, dropping dgram {frame:?}");
+                                        stream_queue.push_front(frame);
                                     }
+                                    num -= 1;
+                                } else if len > max_dgram_payload {
+                                    // Why was this here?
+                                    debug!("Invalid dgram queued with len>max: {len} > {max_dgram_payload}");
+                                    self.dgram_send_queue.pop();
                                 } else {
+                                    trace!("Dgram does not fit, push back with num={num}");
                                     break;
                                 }
                             }
-
+                            if num > 0 {
+                                // Continue pushing Dgrams on the next call to get_packet_for_path
+                                let frame = StreamData::Dgram { num };
+                                stream_queue.push_front(frame);
+                                break 'outer;
+                            }
                         }
                     },
 
@@ -5751,6 +5752,8 @@ impl Connection {
                             ack_eliciting = true;
                             in_flight = true;
                             has_data = true;
+                        } else {
+                            warn!("failed to push StreamData::Stream");
                         }
                     },
 
@@ -5898,10 +5901,10 @@ impl Connection {
                     },
 
                     _ => {
-                        trace!("Don't push back (wildcard): {data:?}");
+                        trace!("wildcare: break pushing StreamData ")
+                        // trace!("Don't push back (wildcard): {data:?}");
                         // stream_queue.push_back(data);
                     },
-
                 }
             }
 
@@ -6207,7 +6210,6 @@ impl Connection {
         if frames.is_empty() {
             //No frames were there to send
             path.recovery.update_app_limited(false);
-            trace!("Return done since frames is empty");
             return Err(Error::Done);
         }
 
@@ -9957,14 +9959,16 @@ impl Connection {
             if log_enabled!(log::Level::Trace) {
                 let mut log = String::with_capacity(100);
                 log.push_str(&format!("Scheduled: "));
-                for (pid, path) in self.paths.iter() {
-                    log.push_str(&format!("P{pid}{{ control: "));
-                    match &path.frame_sched_buf {
+                for (pid, p) in self.paths.iter() {
+                    log.push_str(&format!("P{pid}{{ cwnd={}/{}, pto={}, rtt={}/{} ms, control: ",
+                        p.recovery.cwnd_available(), p.recovery.cwnd(), p.recovery.pto_count,
+                        p.recovery.rtt().as_millis(), p.recovery.rttvar().as_millis()));
+                    match &p.frame_sched_buf {
                         Some(v) => log.push_str(&format!("{v:?}")),
                         None => log.push_str("None"),
                     };
                     log.push_str(&format!("; data: "));
-                    match &path.stream_sched_buf {
+                    match &p.stream_sched_buf {
                         Some(v) => log.push_str(&format!("{v:?}")),
                         None => log.push_str("None"),
                     };

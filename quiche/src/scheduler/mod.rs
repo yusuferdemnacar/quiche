@@ -251,6 +251,8 @@ fn process_lost_frames(conn: &mut Connection, epoch: Epoch) {
     }
 }
 
+// TODO: Rewrite to static function that returns Vec (or writes to provided Vec
+// TODO: split of get_path_specific
 struct ControlFrameConstructor {
     ack: bool,
     ackmp: bool,

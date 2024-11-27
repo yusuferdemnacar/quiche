@@ -41,7 +41,7 @@ pub fn derive_scheduling_decision(
 
     let is_closing = conn.local_error().is_some();
 
-    let mut common_frame_sched_buf: VecDeque<Frame> = VecDeque::new();
+    let mut common_control_frames: VecDeque<Frame> = VecDeque::new();
 
     // Schedule control frames
     for pid in &all_pids {
@@ -80,7 +80,7 @@ pub fn derive_scheduling_decision(
             // let frame_size = frame.wire_len();
             // TODO: look at cwnd
             //TODO: ignore when acks
-            common_frame_sched_buf.push_back(frame);
+            common_control_frames.push_back(frame);
         }
     }
 
@@ -88,8 +88,8 @@ pub fn derive_scheduling_decision(
     for pid in &all_pids {
         let pkt_type = match conn.write_pkt_type(*pid) {
             Ok(v) => v,
-            Err(e) => {
-                debug!("[pid={pid}] no need to write a packet: {e}");
+            Err(_e) => {
+                // debug!("[pid={pid}] no need to write a packet: {e}");
                 // empty frame and stream queue?
                 continue;
             },
@@ -109,8 +109,7 @@ pub fn derive_scheduling_decision(
             "failed to get mutable best path after deriving scheduling decision",
         );
 
-        let mut path_frame_sched_buf: VecDeque<Frame> =
-            common_frame_sched_buf.clone();
+        let mut path_contrl_frames: VecDeque<Frame> = common_control_frames.clone();
         let path_active = path.active();
 
         let idle_timeout = path
@@ -127,13 +126,14 @@ pub fn derive_scheduling_decision(
         if idle_timeout {
             // PING frame must fit
             // Only do this if pto_count is 0?
-            path_frame_sched_buf.push_front(Frame::Ping);
+            trace!("[{pid}] Ping since last sent {} ms ago", path.recovery.last_sent_of_ack_eliciting_pkt().unwrap().elapsed().as_millis());
+            path_contrl_frames.push_front(Frame::Ping);
         }
 
         while let Some(frame) =
             cf_generator.get_path_specific(conn, *pid, pkt_type, epoch)
         {
-            path_frame_sched_buf.push_front(frame);
+            path_contrl_frames.push_front(frame);
         }
 
         let mut stream_sched_buf: VecDeque<StreamData> = VecDeque::new();
@@ -153,7 +153,7 @@ pub fn derive_scheduling_decision(
         let path = conn.paths.get_mut(*pid).expect(
             "failed to get mutable best path after deriving scheduling decision",
         );
-        path.frame_sched_buf = Some(path_frame_sched_buf);
+        path.frame_sched_buf = Some(path_contrl_frames);
         path.stream_sched_buf = Some(stream_sched_buf);
     }
 
@@ -163,15 +163,13 @@ pub fn derive_scheduling_decision(
     // TODO: how are loss probes handled?
 
     if is_closing || next_dgram_len.is_none() {
-        log::trace!("PreferPath: dgram_send_queue={dgram_send_queue_len}");
+        // log::trace!("PreferPath: dgram_send_queue={dgram_send_queue_len}");
         return Ok(());
     }
 
     // Usual overhead: 40 = 21 (QUIC header) + 3 (packet number) + 16 (crypto overhead)
     let next_dgram_len = next_dgram_len.unwrap();
     let min_cwnd = next_dgram_len + 21 + 4 + 16 + 10;
-
-    log::trace!("PreferPath: dgram_send_queue={dgram_send_queue_len}, min_cwnd={min_cwnd}");
 
     let preferred_pid = conn.scheduler.pp_state.prefer_pid;
 
@@ -187,33 +185,34 @@ pub fn derive_scheduling_decision(
         .map(|(pid, p)| (pid, p.recovery.rtt()));
 
     let use_preferred = if let Ok(p) = conn.paths.get(preferred_pid) {
-        let rtt_acceptable = alt_pid
-            .map(|(_, rtt)| p.recovery.rtt() <= rtt * 10)
-            .unwrap_or(true);
-        let oldest_unacked = p.recovery.sent[packet::Epoch::Application]
+        let timeout = p.recovery.rtt()
+            + p.recovery.rttvar() * 4
+            + p.recovery.max_ack_delay;
+        let oldest_unacked_send_time = p.recovery.sent[packet::Epoch::Application]
             .iter()
-            .find(|s| s.ack_eliciting && s.time_acked.is_none());
-        let early_pto = if let Some(sent) = oldest_unacked {
-            let timeout = p.recovery.rtt()
-                + p.recovery.rttvar() * 4
-                + p.recovery.max_ack_delay;
-            let timed_out = (now - sent.time_sent) >= timeout;
-
-            trace!("[{preferred_pid}] use_preferred: active={} && cwnd_av={}>{} && pto={} && rtt_ok={rtt_acceptable} ({}/{:?} ms) && timed_out={} (sent {} ms ago, timeout {} ms, {sent:?}])",
-                    p.active(), p.recovery.cwnd_available(), min_cwnd, p.recovery.pto_count, p.recovery.rtt().as_millis(), alt_pid.map(|(_, rtt)| rtt.as_millis()), timed_out, (now - sent.time_sent).as_millis(), timeout.as_millis());
-
-            sent.ack_eliciting && sent.time_acked.is_none() && timed_out
+            .find(|s| s.ack_eliciting && s.time_acked.is_none())
+            .map(|s| s.time_sent);
+        let timed_out = if let Some(time_sent) = oldest_unacked_send_time {
+            (now - time_sent) >= timeout
         } else {
             false
         };
+        let rtt_acceptable = alt_pid
+            .map(|(_, rtt)| p.recovery.rtt() <= rtt * 10)
+            .unwrap_or(true);
 
-        p.active()
+
+        let decision = p.active()
             && p.recovery.cwnd_available() >= min_cwnd
             // && (p.recovery.pto_count == 0 || p.recovery.cwnd_available() == usize::MAX)
             // Do I need the check cwnd_available == MAX?
             && p.recovery.pto_count == 0
-            && !early_pto
-            && rtt_acceptable
+            && !timed_out
+            && rtt_acceptable;
+
+        trace!("use_preferred [{preferred_pid}] {decision}: active={} && cwnd_needed={}>{} && pto={} && rtt_ok={rtt_acceptable} ({}/{:?} ms) && timed_out={} (sent {} ms ago, timeout {} ms])",
+                p.active(), p.recovery.cwnd_available(), min_cwnd, p.recovery.pto_count, p.recovery.rtt().as_millis(), alt_pid.map(|(_, rtt)| rtt.as_millis()), timed_out, (now - oldest_unacked_send_time.unwrap_or(now)).as_millis(), timeout.as_millis());
+        decision
     } else {
         false
     };
@@ -242,7 +241,6 @@ pub fn derive_scheduling_decision(
         let frame = StreamData::Dgram {
             num: dgram_send_queue_len,
         };
-        trace!("[{send_pid}] Schedule dgram {frame:?}");
 
         let mut stream_sched_buf = path
             .stream_sched_buf
