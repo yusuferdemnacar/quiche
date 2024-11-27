@@ -168,7 +168,7 @@ pub fn derive_scheduling_decision(
         //What about congestion control?
         //println!("trying to get frames to schedule now!");
         while let Some(frame) =
-            cf_generator.get_next_control_frame(conn, pid, pkt_type, epoch)
+            cf_generator.get(conn, pid, pkt_type, epoch)
         {
             //println!("I am trying to schedule a frame: {:?}", frame);
             //TODO: only check frames that are congestion controlled
@@ -302,7 +302,7 @@ pub fn derive_scheduling_decision(
     Ok(())
 }
 
-pub static MINRTT_PACKET: SchedulerFn = SchedulerFn::Packet(get_best_path);
+pub static PACKET: SchedulerFn = SchedulerFn::Packet(get_best_path);
 
-pub static MINRTT_FRAME: SchedulerFn =
+pub static FRAME: SchedulerFn =
     SchedulerFn::Frame(derive_scheduling_decision);

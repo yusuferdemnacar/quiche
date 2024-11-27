@@ -554,7 +554,7 @@ impl StreamMap {
     }
 
     /// Returns the new max_streams_bidi limit.
-    pub fn max_streams_bidi_next(&mut self) -> u64 {
+    pub fn max_streams_bidi_next(&self) -> u64 {
         self.local_max_streams_bidi_next
     }
 
@@ -564,7 +564,7 @@ impl StreamMap {
     }
 
     /// Returns the new max_streams_uni limit.
-    pub fn max_streams_uni_next(&mut self) -> u64 {
+    pub fn max_streams_uni_next(&self) -> u64 {
         self.local_max_streams_uni_next
     }
 

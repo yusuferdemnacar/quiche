@@ -312,7 +312,8 @@ impl ControlFrameConstructor {
     }
 
     /// always returns ack/ackmp first
-    fn get_next_control_frame(
+    /// TODO: don't take mut reference on Connection
+    fn get(
         &mut self, conn: &mut Connection, pid: usize, pkt_type: packet::Type,
         epoch: Epoch,
     ) -> Option<frame::Frame> {
@@ -326,13 +327,12 @@ impl ControlFrameConstructor {
         let multiple_packet_number_spaces = conn.use_path_pkt_num_space(epoch);
         let n_paths = conn.paths.len();
         let is_closing = conn.local_error().is_some();
-        let path = conn.paths.get_mut(pid).expect(
+        let path = conn.paths.get(pid).expect(
             "failed to get mutable best path after deriving scheduling decision",
         );
 
         let path_active = path.active();
         let path_active_scid_seq = path.active_scid_seq;
-        let path_validation_requested = path.validation_requested();
         let path_rtt = path.recovery.rtt();
         let dcid_seq = match path.active_dcid_seq {
             Some(v) => v,
@@ -344,10 +344,12 @@ impl ControlFrameConstructor {
             packet::INITIAL_PACKET_NUMBER_SPACE_ID
         };
 
+        // TODO: do I need or_create?
         let pkt_space = conn
             .pkt_num_spaces
             .spaces
             .get_mut_or_create(epoch, space_id);
+            // TODO: .get(epoch, space_id).unwrap();
 
         if !self.ack
             && !multiple_packet_number_spaces
@@ -376,7 +378,7 @@ impl ControlFrameConstructor {
                 let pns = match conn
                     .pkt_num_spaces
                     .spaces
-                    .get_mut(epoch, active_scid_seq)
+                    .get(epoch, active_scid_seq)
                     .ok()
                 {
                     Some(v) => v,
@@ -409,246 +411,227 @@ impl ControlFrameConstructor {
             }
         }
 
-        if pkt_type == packet::Type::Short {
-            if !self.path_response {
-                while let Some(challenge) = path.pop_received_challenge() {
-                    //TODO: change to peek/iter_received_challenge and pop them in push paket macro
-                    let frame = frame::Frame::PathResponse { data: challenge };
-                    //TODO: if push_to_packet_failed, add other response frames back to path challenge queue while updating the states!
-                    self.path_challenge = true;
+        if pkt_type == packet::Type::Short && !is_closing {
+            if !self.new_connection_id {
+                while let Some(seq_num) =
+                    conn.ids.next_advertise_new_scid_seq()
+                {
+                    let frame = match conn
+                        .ids
+                        .get_new_connection_id_frame_for(seq_num)
+                        .ok()
+                    {
+                        Some(v) => v,
+                        None => return None,
+                    };
+
+                    self.new_connection_id = true;
                     return Some(frame);
-                    // break; //Take only one challenge for now
                 }
             }
 
-            if !self.path_challenge && path_validation_requested {
-                let data = rand::rand_u64().to_be_bytes();
-                let frame = frame::Frame::PathChallenge { data };
+            if path_active {
+                if !self.handshake_done
+                    && conn.handshake_completed
+                    && !conn.handshake_done_sent
+                    && conn.is_server
+                {
+                    let frame = frame::Frame::HandshakeDone;
+                    self.handshake_done = true;
+                    return Some(frame);
+                }
 
-                self.path_challenge = true;
-                return Some(frame);
-            }
+                if !self.max_streams_bidi
+                    && conn.streams.should_update_max_streams_bidi()
+                {
+                    let frame = frame::Frame::MaxStreamsBidi {
+                        max: conn.streams.max_streams_bidi_next(),
+                    };
 
-            if !is_closing {
-                if !self.new_connection_id {
-                    while let Some(seq_num) =
-                        conn.ids.next_advertise_new_scid_seq()
-                    {
-                        let frame = match conn
-                            .ids
-                            .get_new_connection_id_frame_for(seq_num)
-                            .ok()
-                        {
-                            Some(v) => v,
-                            None => return None,
-                        };
+                    self.max_streams_bidi = true;
+                    return Some(frame);
+                }
 
-                        self.new_connection_id = true;
+                if !self.max_streams_uni
+                    && conn.streams.should_update_max_streams_uni()
+                {
+                    let frame = frame::Frame::MaxStreamsUni {
+                        max: conn.streams.max_streams_uni_next(),
+                    };
+
+                    self.max_streams_uni = true;
+                    return Some(frame);
+                }
+
+                if !self.data_blocked {
+                    if let Some(limit) = conn.blocked_limit {
+                        let frame = frame::Frame::DataBlocked { limit };
+
+                        self.data_blocked = true;
                         return Some(frame);
                     }
                 }
 
-                if path_active {
-                    if !self.handshake_done
-                        && conn.handshake_completed
-                        && !conn.handshake_done_sent
-                        && conn.is_server
+                //MAX_STREAM_DATA
+                for sid in conn.streams.almost_full() {
+                    if self
+                        .max_stream_data
+                        .get(&sid)
+                        .map(|v| *v)
+                        .unwrap_or_default()
                     {
-                        let frame = frame::Frame::HandshakeDone;
-                        self.handshake_done = true;
-                        return Some(frame);
+                        continue;
                     }
 
-                    if !self.max_streams_bidi
-                        && conn.streams.should_update_max_streams_bidi()
+                    // TODO: move side-effect to get_packet_for_path
+                    let stream = match conn.streams.get_mut(sid) {
+                        Some(v) => v,
+                        None => {
+                            conn.streams.mark_almost_full(sid, false);
+                            continue;
+                        },
+                    };
+
+                    stream
+                        .recv
+                        .autotune_window(Instant::now(), path.recovery.rtt());
+
+                    let frame = frame::Frame::MaxStreamData {
+                        stream_id: sid,
+                        max: stream.recv.max_data_next(),
+                    };
+
+                    self.max_stream_data.insert(sid, true);
+                    return Some(frame);
+                }
+
+                //MAX_DATA
+                if !self.max_data
+                    && conn.almost_full
+                    && conn.flow_control.max_data()
+                        < conn.flow_control.max_data_next()
+                {
+                    // TODO: Compute the new window in get_packet_for_path and overwrite max in MaxData frame?
+                    conn.flow_control
+                        .autotune_window(Instant::now(), path_rtt);
+
+                    let frame = frame::Frame::MaxData {
+                        max: conn.flow_control.max_data_next(),
+                    };
+                    self.max_data = true;
+
+                    return Some(frame);
+                }
+                //STOP_SENDING
+                while let Some((stream_id, error_code)) =
+                    self.stop_sending.pop()
+                {
+                    let frame = frame::Frame::StopSending {
+                        stream_id,
+                        error_code,
+                    };
+
+                    return Some(frame);
+                }
+
+                //RESET_STREAM
+                //NOTE: switch to vecdeque to use pop front in case that order matters?
+                while let Some((stream_id, (error_code, final_size))) =
+                    self.reset_stream.pop()
+                {
+                    let frame = frame::Frame::ResetStream {
+                        stream_id,
+                        error_code,
+                        final_size,
+                    };
+
+                    return Some(frame);
+                }
+
+                //STREAM_DATA_BLOCKED
+                //NOTE: switch to vecdeque to use pop front in case that order matters?
+                while let Some((stream_id, limit)) =
+                    self.stream_data_blocked.pop()
+                {
+                    let frame =
+                        frame::Frame::StreamDataBlocked { stream_id, limit };
+
+                    return Some(frame);
+                }
+
+                //RETIRE_CONNECTION
+                if !self.retire_connection {
+                    while let Some(seq_num) = conn.ids.next_retire_dcid_seq()
                     {
-                        let frame = frame::Frame::MaxStreamsBidi {
-                            max: conn.streams.max_streams_bidi_next(),
-                        };
-
-                        self.max_streams_bidi = true;
-                        return Some(frame);
-                    }
-
-                    if !self.max_streams_uni
-                        && conn.streams.should_update_max_streams_uni()
-                    {
-                        let frame = frame::Frame::MaxStreamsUni {
-                            max: conn.streams.max_streams_uni_next(),
-                        };
-
-                        self.max_streams_uni = true;
-                        return Some(frame);
-                    }
-
-                    if !self.data_blocked {
-                        if let Some(limit) = conn.blocked_limit {
-                            let frame = frame::Frame::DataBlocked { limit };
-
-                            self.data_blocked = true;
-                            return Some(frame);
-                        }
-                    }
-
-                    //MAX_STREAM_DATA
-                    for sid in conn.streams.almost_full() {
-                        if self
-                            .max_stream_data
-                            .get(&sid)
-                            .map(|v| *v)
-                            .unwrap_or_default()
-                        {
+                        if seq_num == dcid_seq {
                             continue;
                         }
 
-                        let stream = match conn.streams.get_mut(sid) {
-                            Some(v) => v,
-                            None => {
-                                conn.streams.mark_almost_full(sid, false);
-                                continue;
-                            },
-                        };
-
-                        stream
-                            .recv
-                            .autotune_window(Instant::now(), path.recovery.rtt());
-
-                        let frame = frame::Frame::MaxStreamData {
-                            stream_id: sid,
-                            max: stream.recv.max_data_next(),
-                        };
-
-                        self.max_stream_data.insert(sid, true);
-                        return Some(frame);
-                    }
-
-                    //MAX_DATA
-                    if !self.max_data
-                        && conn.almost_full
-                        && conn.flow_control.max_data()
-                            < conn.flow_control.max_data_next()
-                    {
-                        conn.flow_control
-                            .autotune_window(Instant::now(), path_rtt);
-
-                        let frame = frame::Frame::MaxData {
-                            max: conn.flow_control.max_data_next(),
-                        };
-                        self.max_data = true;
-
-                        return Some(frame);
-                    }
-                    //STOP_SENDING
-                    while let Some((stream_id, error_code)) =
-                        self.stop_sending.pop()
-                    {
-                        let frame = frame::Frame::StopSending {
-                            stream_id,
-                            error_code,
-                        };
-
-                        return Some(frame);
-                    }
-
-                    //RESET_STREAM
-                    //NOTE: switch to vecdeque to use pop front in case that order matters?
-                    while let Some((stream_id, (error_code, final_size))) =
-                        self.reset_stream.pop()
-                    {
-                        let frame = frame::Frame::ResetStream {
-                            stream_id,
-                            error_code,
-                            final_size,
-                        };
-
-                        return Some(frame);
-                    }
-
-                    //STREAM_DATA_BLOCKED
-                    //NOTE: switch to vecdeque to use pop front in case that order matters?
-                    while let Some((stream_id, limit)) =
-                        self.stream_data_blocked.pop()
-                    {
                         let frame =
-                            frame::Frame::StreamDataBlocked { stream_id, limit };
+                            frame::Frame::RetireConnectionId { seq_num };
 
+                        self.retire_connection = true;
                         return Some(frame);
                     }
+                }
 
-                    //RETIRE_CONNECTION
-                    if !self.retire_connection {
-                        while let Some(seq_num) = conn.ids.next_retire_dcid_seq()
+                //PATH_ABANDON
+                if !self.path_abandon {
+                    while let Some(pid) = conn.paths.path_abandon() {
+                        let abandoned_path = match conn.paths.get(pid).ok() {
+                            Some(v) => v,
+                            None => continue,
+                        };
+                        let dcid_seq_num = match abandoned_path
+                            .active_scid_seq
+                            .ok_or(Error::InvalidState)
+                            .ok()
                         {
-                            if seq_num == dcid_seq {
-                                continue;
-                            }
-
-                            let frame =
-                                frame::Frame::RetireConnectionId { seq_num };
-
-                            self.retire_connection = true;
-                            return Some(frame);
-                        }
-                    }
-
-                    //PATH_ABANDON
-                    if !self.path_abandon {
-                        while let Some(pid) = conn.paths.path_abandon() {
-                            let abandoned_path = match conn.paths.get(pid).ok() {
-                                Some(v) => v,
-                                None => continue,
-                            };
-                            let dcid_seq_num = match abandoned_path
-                                .active_scid_seq
-                                .ok_or(Error::InvalidState)
-                                .ok()
-                            {
-                                Some(v) => v,
-                                None => continue,
-                            };
-                            let (error_code, reason) = match abandoned_path
-                                .closing_error_code_and_reason()
-                                .ok()
-                            {
-                                Some(v) => v,
-                                None => continue,
-                            };
-
-                            let frame = frame::Frame::PathAbandon {
-                                dcid_seq_num,
-                                error_code,
-                                reason,
-                            };
-
-                            self.path_abandon = true;
-                            return Some(frame);
-                        }
-                    }
-
-                    //PATH_STATUS
-                    if !self.path_status {
-                        while let Some((path_id, seq_num, status)) =
-                            conn.paths.path_status()
+                            Some(v) => v,
+                            None => continue,
+                        };
+                        let (error_code, reason) = match abandoned_path
+                            .closing_error_code_and_reason()
+                            .ok()
                         {
-                            let status_path = match conn.paths.get(path_id).ok() {
-                                Some(v) => v,
-                                None => continue,
-                            };
+                            Some(v) => v,
+                            None => continue,
+                        };
 
-                            let dcid_seq_num = match status_path.active_scid_seq {
-                                Some(v) => v,
-                                None => continue,
-                            };
+                        let frame = frame::Frame::PathAbandon {
+                            dcid_seq_num,
+                            error_code,
+                            reason,
+                        };
 
-                            let frame = frame::Frame::PathStatus {
-                                dcid_seq_num,
-                                seq_num,
-                                status,
-                            };
+                        self.path_abandon = true;
+                        return Some(frame);
+                    }
+                }
 
-                            self.path_status = true;
-                            return Some(frame);
-                        }
+                //PATH_STATUS
+                if !self.path_status {
+                    while let Some((path_id, seq_num, status)) =
+                        conn.paths.path_status()
+                    {
+                        let status_path = match conn.paths.get(path_id).ok() {
+                            Some(v) => v,
+                            None => continue,
+                        };
+
+                        let dcid_seq_num = match status_path.active_scid_seq {
+                            Some(v) => v,
+                            None => continue,
+                        };
+
+                        let frame = frame::Frame::PathStatus {
+                            dcid_seq_num,
+                            seq_num,
+                            status,
+                        };
+
+                        self.path_status = true;
+                        return Some(frame);
                     }
                 }
             }
@@ -686,6 +669,67 @@ impl ControlFrameConstructor {
 
         None
     }
+
+    fn get_path_specific(&mut self, conn: &mut Connection, pid: usize, pkt_type: packet::Type, _epoch: Epoch) -> Option<frame::Frame> {
+        let path = conn.paths.get_mut(pid).expect(
+            "failed to get mutable best path after deriving scheduling decision",
+        );
+        let path_validation_requested = path.validation_requested();
+        if pkt_type == packet::Type::Short {
+            if !self.path_response {
+                while let Some(challenge) = path.pop_received_challenge() {
+                    //TODO: change to peek/iter_received_challenge and pop them in push paket macro
+                    let frame = frame::Frame::PathResponse { data: challenge };
+                    //TODO: if push_to_packet_failed, add other response frames back to path challenge queue while updating the states!
+                    self.path_challenge = true;
+                    return Some(frame);
+                    // break; //Take only one challenge for now
+                }
+            }
+
+            if !self.path_challenge && path_validation_requested {
+                let data = rand::rand_u64().to_be_bytes();
+                let frame = frame::Frame::PathChallenge { data };
+
+                self.path_challenge = true;
+                return Some(frame);
+            }
+        }
+
+        None
+    }
+}
+
+
+
+impl Scheduler {
+    /// New multipath scheduler with algorithm
+    pub fn new_with_algo(algo: SchedulerAlgo) -> Scheduler {
+        Scheduler {
+            // algo,
+            sched_fn: algo.into(),
+            rr_state: roundrobin::State::default(),
+            pp_state: preferpath::State::default(),
+        }
+    }
+
+    /// A packet multipath scheduler algorithm is in use
+    pub fn is_packet_algo(&self) -> bool {
+        if let SchedulerFn::Packet(_) = self.sched_fn {
+            true
+        } else {
+            false
+        }
+    }
+
+    /// A frame multipath scheduler algorithm is in use
+    pub fn is_frame_algo(&self) -> bool {
+        if let SchedulerFn::Frame(_) = self.sched_fn {
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Available multipath packet schedulers.
@@ -703,7 +747,9 @@ impl std::str::FromStr for PacketSchedulerAlgo {
         use PacketSchedulerAlgo::*;
         match name {
             "minrtt" => Ok(MinRTT),
+            "min-rtt" => Ok(MinRTT),
             "roundrobin" => Ok(RoundRobin),
+            "round-robin" => Ok(RoundRobin),
             _ => Err(crate::Error::MultipathScheduler),
         }
     }
@@ -726,6 +772,8 @@ pub enum FrameSchedulerAlgo {
     MinRTT = 0,
     /// RoundRobin frame scheduler
     RoundRobin = 1,
+    /// PreferPath frame Scheduler
+    PreferPath = 2,
 }
 
 impl std::str::FromStr for FrameSchedulerAlgo {
@@ -734,7 +782,11 @@ impl std::str::FromStr for FrameSchedulerAlgo {
         use FrameSchedulerAlgo::*;
         match name {
             "minrtt" => Ok(MinRTT),
+            "min-rtt" => Ok(MinRTT),
             "roundrobin" => Ok(RoundRobin),
+            "round-robin" => Ok(RoundRobin),
+            "preferpath" => Ok(PreferPath),
+            "prefer-path" => Ok(PreferPath),
             _ => Err(crate::Error::MultipathScheduler),
         }
     }
@@ -746,6 +798,7 @@ impl std::fmt::Display for FrameSchedulerAlgo {
         match self {
             MinRTT => write!(f, "MinRTT"),
             RoundRobin => write!(f, "RoundRobin"),
+            PreferPath => write!(f, "PreferPath"),
         }
     }
 }
@@ -771,37 +824,9 @@ pub struct Scheduler {
     pub(crate) sched_fn: &'static SchedulerFn,
 
     rr_state: roundrobin::State,
+
+    pp_state: preferpath::State,
 }
-
-impl Scheduler {
-    /// New multipath scheduler with algorithm
-    pub fn new_with_algo(algo: SchedulerAlgo) -> Scheduler {
-        Scheduler {
-            // algo,
-            sched_fn: algo.into(),
-            rr_state: roundrobin::State::default(),
-        }
-    }
-
-    /// A packet multipath scheduler algorithm is in use
-    pub fn is_packet_algo(&self) -> bool {
-        if let SchedulerFn::Packet(_) = self.sched_fn {
-            true
-        } else {
-            false
-        }
-    }
-
-    /// A frame multipath scheduler algorithm is in use
-    pub fn is_frame_algo(&self) -> bool {
-        if let SchedulerFn::Frame(_) = self.sched_fn {
-            true
-        } else {
-            false
-        }
-    }
-}
-
 /// The scheduler function in use
 pub enum SchedulerFn {
     /// A packet scheduler
@@ -826,8 +851,8 @@ impl From<SchedulerAlgo> for &'static SchedulerFn {
 impl From<PacketSchedulerAlgo> for &'static SchedulerFn {
     fn from(algo: PacketSchedulerAlgo) -> Self {
         match algo {
-            PacketSchedulerAlgo::MinRTT => &minrtt::MINRTT_PACKET,
-            PacketSchedulerAlgo::RoundRobin => &roundrobin::ROUNDROBIN_PACKET,
+            PacketSchedulerAlgo::MinRTT => &minrtt::PACKET,
+            PacketSchedulerAlgo::RoundRobin => &roundrobin::PACKET,
         }
     }
 }
@@ -835,8 +860,9 @@ impl From<PacketSchedulerAlgo> for &'static SchedulerFn {
 impl From<FrameSchedulerAlgo> for &'static SchedulerFn {
     fn from(algo: FrameSchedulerAlgo) -> Self {
         match algo {
-            FrameSchedulerAlgo::MinRTT => &minrtt::MINRTT_FRAME,
-            FrameSchedulerAlgo::RoundRobin => &roundrobin::ROUNDROBIN_FRAME,
+            FrameSchedulerAlgo::MinRTT => &minrtt::FRAME,
+            FrameSchedulerAlgo::RoundRobin => &roundrobin::FRAME,
+            FrameSchedulerAlgo::PreferPath => &preferpath::FRAME,
         }
     }
 }
@@ -847,6 +873,7 @@ impl From<FrameSchedulerAlgo> for &'static SchedulerFn {
 mod minrtt;
 // mod redundant;
 mod roundrobin;
+mod preferpath;
 
 #[cfg(test)]
 mod tests {}
