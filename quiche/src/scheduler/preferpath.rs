@@ -12,7 +12,7 @@ use crate::{
 
 #[derive(Debug)]
 pub struct State {
-    prefer_pid: usize,
+    pub prefer_pid: usize,
     idle_timeout: Duration,
 }
 
@@ -60,7 +60,8 @@ pub fn derive_scheduling_decision(
         let epoch = pkt_type.to_epoch().expect("to_epoch");
         if pkt_type != packet::Type::Short || epoch != packet::Epoch::Application
         {
-            info!("[pid={pid}] called for pkt_type {pkt_type:?} and epoch {epoch:?}, continue");
+            // This is called
+            debug!("[pid={pid}] called for pkt_type {pkt_type:?} and epoch {epoch:?}, continue");
             // Only schedule on paths where we send 1-RTT packets; until then multipath is not
             // enabled and we do not need to schedule anything!
             continue;
