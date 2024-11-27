@@ -30,12 +30,14 @@ pub fn derive_scheduling_decision(
 
     let is_closing = conn.local_error().is_some();
 
+    let mut common_frame_sched_buf: VecDeque<Frame> = VecDeque::new();
+
     // Schedule control frames
-    for pid in all_pids {
+    for pid in &all_pids {
         cf_generator.switch_path(); // Reset all path-related fields
 
         //TODO: for some reason we are stuck in the handshake epoch
-        let pkt_type = match conn.write_pkt_type(pid) {
+        let pkt_type = match conn.write_pkt_type(*pid) {
             Ok(v) => v,
             Err(e) => {
                 debug!("[pid={pid}] no need to write a packet: {e}");
@@ -52,12 +54,50 @@ pub fn derive_scheduling_decision(
             continue;
         }
 
-        let path = conn.paths.get(pid).expect(
+        // let path = conn.paths.get(*pid).expect(
+        //     "failed to get mutable best path after deriving scheduling decision",
+        // );
+        //TODO: for some reason only tries to schedule some frames??
+        //What about congestion control?
+        //println!("trying to get frames to schedule now!");
+        while let Some(frame) = cf_generator.get(conn, *pid, pkt_type, epoch) {
+            // TODO: save and send control frames on all paths (frames which are not )
+            //println!("I am trying to schedule a frame: {:?}", frame);
+            //TODO: only check frames that are congestion controlled
+            //cwnd_check
+            // let frame_size = frame.wire_len();
+            // TODO: look at cwnd
+            //TODO: ignore when acks
+            common_frame_sched_buf.push_back(frame);
+        }
+    }
+    
+    // TODO:
+    for pid in &all_pids {
+        let pkt_type = match conn.write_pkt_type(*pid) {
+            Ok(v) => v,
+            Err(e) => {
+                debug!("[pid={pid}] no need to write a packet: {e}");
+                // empty frame and stream queue?
+                continue
+            },
+        };
+
+        let epoch = pkt_type.to_epoch().expect("to_epoch");
+
+        if pkt_type != packet::Type::Short || epoch != packet::Epoch::Application {
+            info!("[pid={pid}] called for pkt_type {pkt_type:?} and epoch {epoch:?}, continue");
+            // Only schedule on paths where we send 1-RTT packets; until then multipath is not
+            // enabled and we do not need to schedule anything!
+            continue;
+        }
+
+        let path = conn.paths.get(*pid).expect(
             "failed to get mutable best path after deriving scheduling decision",
         );
-        let path_active = path.active();
 
-        let mut frame_sched_buf: VecDeque<Frame> = VecDeque::new();
+        let mut path_frame_sched_buf: VecDeque<Frame> = common_frame_sched_buf.clone();
+        let path_active = path.active();
 
         let idle_timeout = path.recovery.last_sent_of_ack_eliciting_pkt()
                 .map(|s| conn.scheduler.pp_state.idle_timeout.saturating_sub(s.elapsed()) == Duration::ZERO)
@@ -65,25 +105,11 @@ pub fn derive_scheduling_decision(
         if idle_timeout {
             // PING frame must fit
             // Only do this if pto_count is 0?
-            frame_sched_buf.push_back(Frame::Ping);
+            path_frame_sched_buf.push_front(Frame::Ping);
         }
 
-        while let Some(frame) = cf_generator.get_path_specific(conn, pid, pkt_type, epoch) {
-            frame_sched_buf.push_back(frame);
-        }
-
-        //TODO: for some reason only tries to schedule some frames??
-        //What about congestion control?
-        //println!("trying to get frames to schedule now!");
-        while let Some(frame) = cf_generator.get(conn, pid, pkt_type, epoch) {
-            // TODO: save and send control frames on all paths (frames which are not )
-            //println!("I am trying to schedule a frame: {:?}", frame);
-            //TODO: only check frames that are congestion controlled
-            //cwnd_check
-            let frame_size = frame.wire_len();
-            // TODO: look at cwnd
-            //TODO: ignore when acks
-            frame_sched_buf.push_back(frame);
+        while let Some(frame) = cf_generator.get_path_specific(conn, *pid, pkt_type, epoch) {
+            path_frame_sched_buf.push_front(frame);
         }
 
         let mut stream_sched_buf: VecDeque<StreamData> = VecDeque::new();
@@ -99,11 +125,12 @@ pub fn derive_scheduling_decision(
         }
 
         // TODO: also handle STREAM frames
-        let path = conn.paths.get_mut(pid).expect(
+        let path = conn.paths.get_mut(*pid).expect(
             "failed to get mutable best path after deriving scheduling decision",
         );
-        path.frame_sched_buf = Some(frame_sched_buf);
+        path.frame_sched_buf = Some(path_frame_sched_buf);
         path.stream_sched_buf = Some(stream_sched_buf);
+
     }
 
     let next_dgram_len = conn.dgram_send_queue.peek_front_len();
@@ -124,19 +151,27 @@ pub fn derive_scheduling_decision(
 
     let preferred_pid = conn.scheduler.pp_state.prefer_pid;
 
+    let alt_pid = conn
+            .paths
+            .iter()
+            .filter(|(pid, p)| pid != &preferred_pid
+                && p.active()
+                && p.recovery.cwnd_available() >= min_cwnd)
+            .min_by_key(|(_, p)| p.recovery.rtt())
+            .map(|(pid, p)| (pid, p.recovery.rtt()));
+
     let use_preferred = if let Ok(p) = conn.paths.get(preferred_pid) {
-        // let early_pto = if let Some(sent) = p.recovery.sent[packet::Epoch::Application].front() {
+        let rtt_acceptable = alt_pid.map(|(_, rtt)| p.recovery.rtt() <= rtt * 10 ).unwrap_or(true);
         let oldest_unacked = p.recovery.sent[packet::Epoch::Application].iter()
             .find(|s| s.ack_eliciting && s.time_acked.is_none());
         let early_pto = if let Some(sent) = oldest_unacked {
-            let timeout = p.recovery.rtt() + p.recovery.rttvar() * 4;
-            let timed_out = sent.time_sent + timeout >= now;
-            let timed_out2 = (now - sent.time_sent) >= timeout;
+            let timeout = p.recovery.rtt() + p.recovery.rttvar() * 4 + p.recovery.max_ack_delay;
+            let timed_out = (now - sent.time_sent) >= timeout;
             
-            trace!("[{preferred_pid}] use_preferred: active={} && cwnd_av={}>{} && pto_count={} && timed_out={}/{} (sent {} ms ago, timeout {} ms, {sent:?}])",
-                    p.active(), p.recovery.cwnd_available(), min_cwnd, p.recovery.pto_count, timed_out, timed_out2, (now - sent.time_sent).as_millis(), timeout.as_millis());
+            trace!("[{preferred_pid}] use_preferred: active={} && cwnd_av={}>{} && pto={} && rtt_ok={rtt_acceptable} ({}/{:?} ms) && timed_out={} (sent {} ms ago, timeout {} ms, {sent:?}])",
+                    p.active(), p.recovery.cwnd_available(), min_cwnd, p.recovery.pto_count, p.recovery.rtt().as_millis(), alt_pid.map(|(_, rtt)| rtt.as_millis()), timed_out, (now - sent.time_sent).as_millis(), timeout.as_millis());
 
-            sent.ack_eliciting && sent.time_acked.is_none() && timed_out2
+            sent.ack_eliciting && sent.time_acked.is_none() && timed_out
         } else {
             false
         };
@@ -147,6 +182,7 @@ pub fn derive_scheduling_decision(
             // Do I need the check cwnd_available == MAX?
             && p.recovery.pto_count == 0
             && !early_pto
+            && rtt_acceptable
     } else {
         false
     };
@@ -156,14 +192,7 @@ pub fn derive_scheduling_decision(
     let send_pid = if use_preferred {
         Some(preferred_pid)
     } else {
-        conn
-            .paths
-            .iter()
-            .filter(|(pid, p)| pid != &preferred_pid
-                && p.active()
-                && p.recovery.cwnd_available() >= min_cwnd)
-            .min_by_key(|(_, p)| p.recovery.rtt())
-            .map(|(pid, _)| pid)
+        alt_pid.map(|(pid, _)| pid)
     };
 
     if let Some(send_pid) = send_pid {
