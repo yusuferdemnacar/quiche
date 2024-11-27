@@ -1,6 +1,14 @@
-use std::{collections::VecDeque, time::{self, Duration}};
+use std::{
+    collections::VecDeque,
+    time::{self, Duration},
+};
 
-use crate::{frame::{self, Frame}, packet, path::{Path, StreamData}, Connection, PathStatus, SendInstructions};
+use crate::{
+    frame::{self, Frame},
+    packet,
+    path::StreamData,
+    Connection,
+};
 
 #[derive(Debug)]
 pub struct State {
@@ -10,7 +18,10 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        Self { prefer_pid: 1, idle_timeout: Duration::from_millis(100) }
+        Self {
+            prefer_pid: 1,
+            idle_timeout: Duration::from_millis(100),
+        }
     }
 }
 
@@ -42,12 +53,13 @@ pub fn derive_scheduling_decision(
             Err(e) => {
                 debug!("[pid={pid}] no need to write a packet: {e}");
                 // empty frame and stream queue?
-                continue
+                continue;
             },
         };
 
         let epoch = pkt_type.to_epoch().expect("to_epoch");
-        if pkt_type != packet::Type::Short || epoch != packet::Epoch::Application {
+        if pkt_type != packet::Type::Short || epoch != packet::Epoch::Application
+        {
             info!("[pid={pid}] called for pkt_type {pkt_type:?} and epoch {epoch:?}, continue");
             // Only schedule on paths where we send 1-RTT packets; until then multipath is not
             // enabled and we do not need to schedule anything!
@@ -71,7 +83,7 @@ pub fn derive_scheduling_decision(
             common_frame_sched_buf.push_back(frame);
         }
     }
-    
+
     // TODO:
     for pid in &all_pids {
         let pkt_type = match conn.write_pkt_type(*pid) {
@@ -79,13 +91,14 @@ pub fn derive_scheduling_decision(
             Err(e) => {
                 debug!("[pid={pid}] no need to write a packet: {e}");
                 // empty frame and stream queue?
-                continue
+                continue;
             },
         };
 
         let epoch = pkt_type.to_epoch().expect("to_epoch");
 
-        if pkt_type != packet::Type::Short || epoch != packet::Epoch::Application {
+        if pkt_type != packet::Type::Short || epoch != packet::Epoch::Application
+        {
             info!("[pid={pid}] called for pkt_type {pkt_type:?} and epoch {epoch:?}, continue");
             // Only schedule on paths where we send 1-RTT packets; until then multipath is not
             // enabled and we do not need to schedule anything!
@@ -96,19 +109,30 @@ pub fn derive_scheduling_decision(
             "failed to get mutable best path after deriving scheduling decision",
         );
 
-        let mut path_frame_sched_buf: VecDeque<Frame> = common_frame_sched_buf.clone();
+        let mut path_frame_sched_buf: VecDeque<Frame> =
+            common_frame_sched_buf.clone();
         let path_active = path.active();
 
-        let idle_timeout = path.recovery.last_sent_of_ack_eliciting_pkt()
-                .map(|s| conn.scheduler.pp_state.idle_timeout.saturating_sub(s.elapsed()) == Duration::ZERO)
-                .unwrap_or(false);
+        let idle_timeout = path
+            .recovery
+            .last_sent_of_ack_eliciting_pkt()
+            .map(|s| {
+                conn.scheduler
+                    .pp_state
+                    .idle_timeout
+                    .saturating_sub(s.elapsed())
+                    == Duration::ZERO
+            })
+            .unwrap_or(false);
         if idle_timeout {
             // PING frame must fit
             // Only do this if pto_count is 0?
             path_frame_sched_buf.push_front(Frame::Ping);
         }
 
-        while let Some(frame) = cf_generator.get_path_specific(conn, *pid, pkt_type, epoch) {
+        while let Some(frame) =
+            cf_generator.get_path_specific(conn, *pid, pkt_type, epoch)
+        {
             path_frame_sched_buf.push_front(frame);
         }
 
@@ -117,7 +141,8 @@ pub fn derive_scheduling_decision(
 
         // Push Crypto Frames: is not called as far as I can see
         let crypto_space = conn.pkt_num_spaces.crypto.get_mut(epoch);
-        if crypto_space.crypto_stream.is_flushable() && path_active && !is_closing {
+        if crypto_space.crypto_stream.is_flushable() && path_active && !is_closing
+        {
             let len = frame::MAX_CRYPTO_OVERHEAD; //TODO: change to something that makes sense
             let frame = StreamData::Crypto { len };
             stream_sched_buf.push_back(frame);
@@ -130,7 +155,6 @@ pub fn derive_scheduling_decision(
         );
         path.frame_sched_buf = Some(path_frame_sched_buf);
         path.stream_sched_buf = Some(stream_sched_buf);
-
     }
 
     let next_dgram_len = conn.dgram_send_queue.peek_front_len();
@@ -152,22 +176,29 @@ pub fn derive_scheduling_decision(
     let preferred_pid = conn.scheduler.pp_state.prefer_pid;
 
     let alt_pid = conn
-            .paths
-            .iter()
-            .filter(|(pid, p)| pid != &preferred_pid
+        .paths
+        .iter()
+        .filter(|(pid, p)| {
+            pid != &preferred_pid
                 && p.active()
-                && p.recovery.cwnd_available() >= min_cwnd)
-            .min_by_key(|(_, p)| p.recovery.rtt())
-            .map(|(pid, p)| (pid, p.recovery.rtt()));
+                && p.recovery.cwnd_available() >= min_cwnd
+        })
+        .min_by_key(|(_, p)| p.recovery.rtt())
+        .map(|(pid, p)| (pid, p.recovery.rtt()));
 
     let use_preferred = if let Ok(p) = conn.paths.get(preferred_pid) {
-        let rtt_acceptable = alt_pid.map(|(_, rtt)| p.recovery.rtt() <= rtt * 10 ).unwrap_or(true);
-        let oldest_unacked = p.recovery.sent[packet::Epoch::Application].iter()
+        let rtt_acceptable = alt_pid
+            .map(|(_, rtt)| p.recovery.rtt() <= rtt * 10)
+            .unwrap_or(true);
+        let oldest_unacked = p.recovery.sent[packet::Epoch::Application]
+            .iter()
             .find(|s| s.ack_eliciting && s.time_acked.is_none());
         let early_pto = if let Some(sent) = oldest_unacked {
-            let timeout = p.recovery.rtt() + p.recovery.rttvar() * 4 + p.recovery.max_ack_delay;
+            let timeout = p.recovery.rtt()
+                + p.recovery.rttvar() * 4
+                + p.recovery.max_ack_delay;
             let timed_out = (now - sent.time_sent) >= timeout;
-            
+
             trace!("[{preferred_pid}] use_preferred: active={} && cwnd_av={}>{} && pto={} && rtt_ok={rtt_acceptable} ({}/{:?} ms) && timed_out={} (sent {} ms ago, timeout {} ms, {sent:?}])",
                     p.active(), p.recovery.cwnd_available(), min_cwnd, p.recovery.pto_count, p.recovery.rtt().as_millis(), alt_pid.map(|(_, rtt)| rtt.as_millis()), timed_out, (now - sent.time_sent).as_millis(), timeout.as_millis());
 
@@ -186,7 +217,7 @@ pub fn derive_scheduling_decision(
     } else {
         false
     };
-    
+
     // TODO: schedule loss probes
 
     let send_pid = if use_preferred {
@@ -200,7 +231,6 @@ pub fn derive_scheduling_decision(
             "failed to get mutable best path after deriving scheduling decision",
         );
 
-
         //Push DGRAM Frames
         // let max_dgram_len = conn.dgram_max_writable_len();
         // let dgrams_to_emit = max_dgram_len.is_some();
@@ -209,10 +239,15 @@ pub fn derive_scheduling_decision(
         //TODO: think //about when to //send datagrams
         // if do_dgram && path_active && !is_closing {
         let dgram_send_queue_len = conn.dgram_send_queue.len();
-        let frame = StreamData::Dgram { num: dgram_send_queue_len };
+        let frame = StreamData::Dgram {
+            num: dgram_send_queue_len,
+        };
         trace!("[{send_pid}] Schedule dgram {frame:?}");
 
-        let mut stream_sched_buf = path.stream_sched_buf.take().unwrap_or_else(|| VecDeque::new());
+        let mut stream_sched_buf = path
+            .stream_sched_buf
+            .take()
+            .unwrap_or_else(|| VecDeque::new());
         stream_sched_buf.push_back(frame);
         path.stream_sched_buf = Some(stream_sched_buf);
     } else {
@@ -222,4 +257,5 @@ pub fn derive_scheduling_decision(
     Ok(())
 }
 
-pub static FRAME: super::SchedulerFn = super::SchedulerFn::Frame(derive_scheduling_decision);
+pub static FRAME: super::SchedulerFn =
+    super::SchedulerFn::Frame(derive_scheduling_decision);

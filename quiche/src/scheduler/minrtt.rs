@@ -167,9 +167,7 @@ pub fn derive_scheduling_decision(
         //TODO: for some reason only tries to schedule some frames??
         //What about congestion control?
         //println!("trying to get frames to schedule now!");
-        while let Some(frame) =
-            cf_generator.get(conn, pid, pkt_type, epoch)
-        {
+        while let Some(frame) = cf_generator.get(conn, pid, pkt_type, epoch) {
             //println!("I am trying to schedule a frame: {:?}", frame);
             //TODO: only check frames that are congestion controlled
             //cwnd_check
@@ -304,5 +302,4 @@ pub fn derive_scheduling_decision(
 
 pub static PACKET: SchedulerFn = SchedulerFn::Packet(get_best_path);
 
-pub static FRAME: SchedulerFn =
-    SchedulerFn::Frame(derive_scheduling_decision);
+pub static FRAME: SchedulerFn = SchedulerFn::Frame(derive_scheduling_decision);

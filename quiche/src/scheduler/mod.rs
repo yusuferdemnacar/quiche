@@ -349,7 +349,7 @@ impl ControlFrameConstructor {
             .pkt_num_spaces
             .spaces
             .get_mut_or_create(epoch, space_id);
-            // TODO: .get(epoch, space_id).unwrap();
+        // TODO: .get(epoch, space_id).unwrap();
 
         if !self.ack
             && !multiple_packet_number_spaces
@@ -413,9 +413,7 @@ impl ControlFrameConstructor {
 
         if pkt_type == packet::Type::Short && !is_closing {
             if !self.new_connection_id {
-                while let Some(seq_num) =
-                    conn.ids.next_advertise_new_scid_seq()
-                {
+                while let Some(seq_num) = conn.ids.next_advertise_new_scid_seq() {
                     let frame = match conn
                         .ids
                         .get_new_connection_id_frame_for(seq_num)
@@ -512,8 +510,7 @@ impl ControlFrameConstructor {
                         < conn.flow_control.max_data_next()
                 {
                     // TODO: Compute the new window in get_packet_for_path and overwrite max in MaxData frame?
-                    conn.flow_control
-                        .autotune_window(Instant::now(), path_rtt);
+                    conn.flow_control.autotune_window(Instant::now(), path_rtt);
 
                     let frame = frame::Frame::MaxData {
                         max: conn.flow_control.max_data_next(),
@@ -523,8 +520,7 @@ impl ControlFrameConstructor {
                     return Some(frame);
                 }
                 //STOP_SENDING
-                while let Some((stream_id, error_code)) =
-                    self.stop_sending.pop()
+                while let Some((stream_id, error_code)) = self.stop_sending.pop()
                 {
                     let frame = frame::Frame::StopSending {
                         stream_id,
@@ -561,14 +557,12 @@ impl ControlFrameConstructor {
 
                 //RETIRE_CONNECTION
                 if !self.retire_connection {
-                    while let Some(seq_num) = conn.ids.next_retire_dcid_seq()
-                    {
+                    while let Some(seq_num) = conn.ids.next_retire_dcid_seq() {
                         if seq_num == dcid_seq {
                             continue;
                         }
 
-                        let frame =
-                            frame::Frame::RetireConnectionId { seq_num };
+                        let frame = frame::Frame::RetireConnectionId { seq_num };
 
                         self.retire_connection = true;
                         return Some(frame);
@@ -670,7 +664,10 @@ impl ControlFrameConstructor {
         None
     }
 
-    fn get_path_specific(&mut self, conn: &mut Connection, pid: usize, pkt_type: packet::Type, _epoch: Epoch) -> Option<frame::Frame> {
+    fn get_path_specific(
+        &mut self, conn: &mut Connection, pid: usize, pkt_type: packet::Type,
+        _epoch: Epoch,
+    ) -> Option<frame::Frame> {
         let path = conn.paths.get_mut(pid).expect(
             "failed to get mutable best path after deriving scheduling decision",
         );
@@ -699,8 +696,6 @@ impl ControlFrameConstructor {
         None
     }
 }
-
-
 
 impl Scheduler {
     /// New multipath scheduler with algorithm
@@ -872,8 +867,8 @@ impl From<FrameSchedulerAlgo> for &'static SchedulerFn {
 // mod dgram;
 mod minrtt;
 // mod redundant;
-mod roundrobin;
 mod preferpath;
+mod roundrobin;
 
 #[cfg(test)]
 mod tests {}

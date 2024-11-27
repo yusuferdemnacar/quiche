@@ -1,8 +1,12 @@
 use std::{collections::VecDeque, net::SocketAddr, time};
 
-use ring::pbkdf2::derive;
 
-use crate::{frame::{self, Frame}, packet, path::{Path, StreamData}, Connection, PathStatus, SendInstructions};
+use crate::{
+    frame::{self, Frame},
+    packet,
+    path::StreamData,
+    Connection, PathStatus, SendInstructions,
+};
 
 #[derive(Debug, Default)]
 pub struct State {
@@ -157,14 +161,16 @@ pub fn derive_scheduling_decision(
             Err(e) => {
                 debug!("[pid={pid}] no pkt type: {e}");
                 // empty frame and stream queue?
-                continue
+                continue;
             },
         };
 
         let epoch = pkt_type.to_epoch().expect("to_epoch");
         if pkt_type != packet::Type::Short || epoch != packet::Epoch::Application
         {
-            debug!("RoundRobin called for pkt_type {pkt_type:?} and epoch {epoch:?}");
+            debug!(
+                "RoundRobin called for pkt_type {pkt_type:?} and epoch {epoch:?}"
+            );
         }
 
         if pkt_type != packet::Type::Short {
@@ -186,9 +192,7 @@ pub fn derive_scheduling_decision(
         //TODO: for some reason only tries to schedule some frames??
         //What about congestion control?
         //println!("trying to get frames to schedule now!");
-        while let Some(frame) =
-            cf_generator.get(conn, pid, pkt_type, epoch)
-        {
+        while let Some(frame) = cf_generator.get(conn, pid, pkt_type, epoch) {
             //println!("I am trying to schedule a frame: {:?}", frame);
             //TODO: only check frames that are congestion controlled
             //cwnd_check
@@ -201,7 +205,7 @@ pub fn derive_scheduling_decision(
 
         let mut stream_sched_buf: VecDeque<StreamData> = VecDeque::new();
         //TODO: schedule stream data stuff as well, with congestion control in mind!
-        let mut stream_sizes = conn.streams.get_stream_sizes();
+        let stream_sizes = conn.streams.get_stream_sizes();
         //println!("Stream_sizes: {:?}", stream_sizes);
 
         // Push Crypto Frames: is not called as far as I can see
@@ -223,7 +227,9 @@ pub fn derive_scheduling_decision(
         // if do_dgram && path_active && !is_closing {
         let dgram_send_queue_len = conn.dgram_send_queue.len();
         if dgram_send_queue_len > 0 && send_pid == pid {
-            let frame = StreamData::Dgram { num: dgram_send_queue_len };
+            let frame = StreamData::Dgram {
+                num: dgram_send_queue_len,
+            };
             trace!("[{pid}] Schedule dgram {frame:?}");
             stream_sched_buf.push_back(frame);
             conn.scheduler.rr_state.prev_pid = send_pid;
@@ -242,7 +248,7 @@ pub fn derive_scheduling_decision(
     Ok(())
 }
 
-pub static FRAME: super::SchedulerFn = super::SchedulerFn::Frame(derive_scheduling_decision);
+pub static FRAME: super::SchedulerFn =
+    super::SchedulerFn::Frame(derive_scheduling_decision);
 
-pub static PACKET: super::SchedulerFn =
-    super::SchedulerFn::Packet(get_best_path);
+pub static PACKET: super::SchedulerFn = super::SchedulerFn::Packet(get_best_path);
