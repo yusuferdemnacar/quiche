@@ -775,6 +775,10 @@ impl Recovery {
         self.rtt() + cmp::max(self.rttvar * 4, GRANULARITY)
     }
 
+    // pub fn early_pto(&self) -> Duration {
+    //     self.rtt() + cmp::max(self.rttvar * 1, GRANULARITY)
+    // }
+
     pub fn delivery_rate(&self) -> u64 {
         self.delivery_rate.sample_delivery_rate()
     }

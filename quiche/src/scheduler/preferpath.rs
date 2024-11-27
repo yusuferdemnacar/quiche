@@ -1,20 +1,21 @@
-use std::{collections::VecDeque, time};
+use std::{collections::VecDeque, time::{self, Duration}};
 
 use crate::{frame::{self, Frame}, packet, path::{Path, StreamData}, Connection, PathStatus, SendInstructions};
 
 #[derive(Debug)]
 pub struct State {
     prefer_pid: usize,
+    idle_timeout: Duration,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { prefer_pid: 1 }
+        Self { prefer_pid: 1, idle_timeout: Duration::from_millis(100) }
     }
 }
 
 pub fn derive_scheduling_decision(
-    conn: &mut Connection, _now: time::Instant,
+    conn: &mut Connection, now: time::Instant,
 ) -> crate::Result<()> {
     let mut cf_generator = super::ControlFrameConstructor::new(conn);
 
@@ -57,6 +58,15 @@ pub fn derive_scheduling_decision(
         let path_active = path.active();
 
         let mut frame_sched_buf: VecDeque<Frame> = VecDeque::new();
+
+        let idle_timeout = path.recovery.last_sent_of_ack_eliciting_pkt()
+                .map(|s| conn.scheduler.pp_state.idle_timeout.saturating_sub(s.elapsed()) == Duration::ZERO)
+                .unwrap_or(false);
+        if idle_timeout {
+            // PING frame must fit
+            // Only do this if pto_count is 0?
+            frame_sched_buf.push_back(Frame::Ping);
+        }
 
         while let Some(frame) = cf_generator.get_path_specific(conn, pid, pkt_type, epoch) {
             frame_sched_buf.push_back(frame);
@@ -115,15 +125,33 @@ pub fn derive_scheduling_decision(
     let preferred_pid = conn.scheduler.pp_state.prefer_pid;
 
     let use_preferred = if let Ok(p) = conn.paths.get(preferred_pid) {
-        // Preferred path is available
+        // let early_pto = if let Some(sent) = p.recovery.sent[packet::Epoch::Application].front() {
+        let oldest_unacked = p.recovery.sent[packet::Epoch::Application].iter()
+            .find(|s| s.ack_eliciting && s.time_acked.is_none());
+        let early_pto = if let Some(sent) = oldest_unacked {
+            let timeout = p.recovery.rtt() + p.recovery.rttvar() * 4;
+            let timed_out = sent.time_sent + timeout >= now;
+            let timed_out2 = (now - sent.time_sent) >= timeout;
+            
+            trace!("[{preferred_pid}] use_preferred: active={} && cwnd_av={}>{} && pto_count={} && timed_out={}/{} (sent {} ms ago, timeout {} ms, {sent:?}])",
+                    p.active(), p.recovery.cwnd_available(), min_cwnd, p.recovery.pto_count, timed_out, timed_out2, (now - sent.time_sent).as_millis(), timeout.as_millis());
+
+            sent.ack_eliciting && sent.time_acked.is_none() && timed_out2
+        } else {
+            false
+        };
+
         p.active()
             && p.recovery.cwnd_available() >= min_cwnd
             // && (p.recovery.pto_count == 0 || p.recovery.cwnd_available() == usize::MAX)
             // Do I need the check cwnd_available == MAX?
             && p.recovery.pto_count == 0
+            && !early_pto
     } else {
         false
     };
+    
+    // TODO: schedule loss probes
 
     let send_pid = if use_preferred {
         Some(preferred_pid)

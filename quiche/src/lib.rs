@@ -5536,7 +5536,8 @@ impl Connection {
                 } else {
                     // packet is full
                     // retain frame for the next packet
-                    trace!("[pid={send_pid}] Failed to push {frame:?}");
+                    trace!("[pid={send_pid}] Failed to push {frame:?}, left={left}, cwnd {}/{}",
+                        path.recovery.cwnd_available(), path.recovery.cwnd());
                     frame_queue.push_front(frame);
                     break;
                 }
@@ -9967,7 +9968,7 @@ impl Connection {
                         Some(v) => log.push_str(&format!("{v:?}")),
                         None => log.push_str("None"),
                     };
-                    log.push_str(" } ");
+                    log.push_str("} ");
                 }
                 trace!("{log}");
             }
