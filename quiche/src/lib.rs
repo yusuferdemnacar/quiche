@@ -5003,10 +5003,20 @@ impl Connection {
             return Err(Error::Done);
         }
 
-        let mut b = octets::OctetsMut::with_slice(out);
-        let pkt_type = self.write_pkt_type(send_pid)?;
+        // Limit output packet size to respect the sender and receiver's
+        // maximum UDP payload size limit.
+        let mut left = cmp::min(out.len(), self.max_send_udp_payload_size());
+
+        let mut b = octets::OctetsMut::with_slice(&mut out[..left]);
+        let pkt_type = match self.write_pkt_type(send_pid) {
+            Ok(v) => v,
+            Err(e) if e == Error::Done => {
+                trace!("write_pkt_type returned Done, proceed with Type Short / Epoch Application");
+                Type::Short
+            },
+            Err(e) => return Err(e),
+        };
         let epoch = pkt_type.to_epoch()?;
-        let mut left = b.cap();
         let is_closing = self.local_error.is_some();
         let max_dgram_len = self.dgram_max_writable_len();
 
@@ -5120,6 +5130,7 @@ impl Connection {
                 // failed because cwnd is almost full. In such case app_limited
                 // is set to false here to make cwnd grow when ACK is received.
                 path.recovery.update_app_limited(false);
+                trace!("Return done since left={left} < overhad={overhead}");
                 return Err(Error::Done);
             },
         }
@@ -5127,6 +5138,7 @@ impl Connection {
         // Make sure there is enough space for the minimum payload length.
         if left < PAYLOAD_MIN_LEN {
             path.recovery.update_app_limited(false);
+            trace!("Return done since left={left} < PAYLOAD_MIN_LEN {PAYLOAD_MIN_LEN}");
             return Err(Error::Done);
         }
 
@@ -5513,17 +5525,18 @@ impl Connection {
             let mut frame_queue = path.frame_sched_buf.take().unwrap_or(VecDeque::new());
             let mut stream_queue = path.stream_sched_buf.take().unwrap_or(VecDeque::new());
 
-
             // Add frame from Frames Queue
             while let Some(frame) = frame_queue.pop_front() {
 
                 //NOTE: cloning is inefficient here; add check if packet has enough space left before
                 //cloning a copy/don't push and break
                 if push_frame_to_pkt!(b, frames, frame.clone(), left) {
+                    trace!("[pid={send_pid}] Pushed {frame:?}");
                     // State is updated later on by iterating over frames list
                 } else {
                     // packet is full
                     // retain frame for the next packet
+                    trace!("[pid={send_pid}] Failed to push {frame:?}");
                     frame_queue.push_front(frame);
                     break;
                 }
@@ -5537,18 +5550,21 @@ impl Connection {
 
             //TODO: find better loop condition: rewrite to while let and integrate checks if enough
             //space is left in the body
-            let mut stream_items = stream_queue.len();
+            // let mut stream_items = stream_queue.len();
+            let stream_items = -1;
 
+            trace!("[pid={send_pid}] begin: stream_queue={} left={left}", stream_queue.len());
             while let Some(data) = stream_queue.pop_front() {
-                if !(left > 0) {
+                trace!("[pid={send_pid}] stream_queue={}, data={data:?}, left={left}", stream_queue.len());
+                if left == 0 {
                     break;
                 }
-                if stream_items == 0 {
-                    stream_queue.push_front(data);
-                    break;
+                // if stream_items == 0 {
+                //     stream_queue.push_front(data);
+                //     break;
 
-                }
-                stream_items -= 1;
+                // }
+                // stream_items -= 1;
 
                 let correct_packet_type = pkt_type == packet::Type::Short || pkt_type == packet::Type::ZeroRTT;
                 let send_data = correct_packet_type && !is_closing && path.active();
@@ -5642,7 +5658,9 @@ impl Connection {
                                     if num > 1 {
                                         stream_queue.push_front(StreamData::Dgram {num: num - 1});
 
-                                        stream_items += 1;
+
+                                        // TODO: reenable
+                                        // stream_items += 1;
                                     }
                                 } else {
                                     break;
@@ -5799,7 +5817,6 @@ impl Connection {
                     },
 
                     StreamData::StreamOff { sid, off, len: len_to_write } if send_data && (consider_standby_paths || !path.is_standby()) => {
-                        println!("Trying to put stream data in the packet!");
                         if len_to_write == 0 {
                             continue;
                         }
@@ -5819,13 +5836,21 @@ impl Connection {
                         let max_len = match left.checked_sub(hdr_len) {
                             Some(v) => std::cmp::min(v, len_to_write),
                             None => {
-                                //self.streams.remove_flushable();
+                                let e = StreamData::StreamOff{
+                                    sid,
+                                    off,
+                                    len: len_to_write,
+                                };
+                                trace!("[pid={send_pid}] Push back StreamOff since left={left} < hdr_len={hdr_len}");
+                                stream_queue.push_front(e);
                                 continue;
                             },
                         };
 
                         let (mut stream_hdr, mut stream_payload) =
                             b.split_at(hdr_off + hdr_len)?;
+
+                        debug!("pid={send_pid} Trying StreamOff: {sid} {off} {len_to_write}, max_len={max_len}");
 
                         // Write stream data into the packet buffer.
                         let (len, fin) = stream
@@ -5860,18 +5885,20 @@ impl Connection {
                         }
 
                         if len < len_to_write {
-                            stream_queue.push_front(StreamData::StreamOff{
+                            let e = StreamData::StreamOff{
                                 sid,
                                 off: off + len as u64,
                                 len: len_to_write - len
-                            });
-
+                            };
+                            trace!("[pid={send_pid}] Push back StreamOff {e:?}");
+                            stream_queue.push_front(e);
                         }
 
                     },
 
                     _ => {
-                        stream_queue.push_back(data);
+                        trace!("Don't push back (wildcard): {data:?}");
+                        // stream_queue.push_back(data);
                     },
 
                 }
@@ -5961,14 +5988,14 @@ impl Connection {
                         in_flight = true;
                     },
                     frame::Frame::NewConnectionId {
-                        seq_num: _,
+                        seq_num,
                         retire_prior_to: _,
                         conn_id: _,
                         reset_token: _,
                     } => {
                         ack_eliciting = true;
                         in_flight = true;
-                        //TODO: complete
+                        self.ids.mark_advertise_new_scid_seq(*seq_num, false);
                     },
                     frame::Frame::HandshakeDone {} => {
                         self.handshake_done_sent = true;
@@ -6179,6 +6206,7 @@ impl Connection {
         if frames.is_empty() {
             //No frames were there to send
             path.recovery.update_app_limited(false);
+            trace!("Return done since frames is empty");
             return Err(Error::Done);
         }
 
@@ -9923,7 +9951,28 @@ impl Connection {
     /// Call the multipath frame scheduler. Returns `Ok(())` if a packet-based scheduler is in use.
     pub fn derive_scheduling_decision(&mut self) -> Result<()> {
         if let scheduler::SchedulerFn::Frame(sched_fn) = &self.scheduler.sched_fn {
-            (*sched_fn)(self, time::Instant::now())
+            let res = (*sched_fn)(self, time::Instant::now())?;
+
+            if log_enabled!(log::Level::Trace) {
+                let mut log = String::with_capacity(100);
+                log.push_str(&format!("Scheduled: "));
+                for (pid, path) in self.paths.iter() {
+                    log.push_str(&format!("P{pid}{{ control: "));
+                    match &path.frame_sched_buf {
+                        Some(v) => log.push_str(&format!("{v:?}")),
+                        None => log.push_str("None"),
+                    };
+                    log.push_str(&format!("; data: "));
+                    match &path.stream_sched_buf {
+                        Some(v) => log.push_str(&format!("{v:?}")),
+                        None => log.push_str("None"),
+                    };
+                    log.push_str(" } ");
+                }
+                trace!("{log}");
+            }
+
+            Ok(res)
         } else {
             Ok(())
         }

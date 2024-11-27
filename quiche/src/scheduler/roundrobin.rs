@@ -1,10 +1,12 @@
-use std::net::SocketAddr;
+use std::{collections::VecDeque, net::SocketAddr, time};
 
-use crate::{Connection, PathStatus, SendInstructions};
+use ring::pbkdf2::derive;
+
+use crate::{frame::{self, Frame}, packet, path::{Path, StreamData}, Connection, PathStatus, SendInstructions};
 
 #[derive(Debug, Default)]
 pub struct State {
-    prev_path: usize,
+    prev_pid: usize,
 }
 
 fn packet_get_best_data_path<'a>(
@@ -38,9 +40,9 @@ fn packet_get_best_data_path<'a>(
     }
     let (path_id, path) = av_paths
         .iter()
-        .find(|(path_id, _)| *path_id > conn.scheduler.rr_state.prev_path)
+        .find(|(path_id, _)| *path_id > conn.scheduler.rr_state.prev_pid)
         .unwrap_or(&av_paths[0]);
-    conn.scheduler.rr_state.prev_path = *path_id;
+    conn.scheduler.rr_state.prev_pid = *path_id;
     trace!(
         "RR: select P{} ({} av_paths), {} -> {}",
         path_id,
@@ -118,6 +120,129 @@ fn get_best_path<'a>(
 
     super::resolve_pid(conn, scheduled_pid)
 }
+
+pub fn derive_scheduling_decision(
+    conn: &mut Connection, _now: time::Instant,
+) -> crate::Result<()> {
+    let mut cf_generator = super::ControlFrameConstructor::new(conn);
+
+    super::process_lost_frames(conn, packet::Epoch::Application);
+
+    let av_pids: Vec<usize> = conn
+        .paths
+        .iter()
+        .filter(|(_, p)| p.active())
+        .map(|(pid, _)| pid)
+        .collect();
+
+    let send_pid: usize = *av_pids
+        .iter()
+        .find(|pid| **pid > conn.scheduler.rr_state.prev_pid)
+        .unwrap_or(&av_pids[0]);
+
+    let all_pids: Vec<_> = conn
+        .paths
+        .iter()
+        // .filter(|(pid, p)| p.active())
+        .map(|(pid, _)| pid)
+        .collect();
+
+    // Schedule control frames
+    for pid in all_pids {
+        cf_generator.switch_path(); // Reset all path-related fields
+
+        //TODO: for some reason we are stuck in the handshake epoch
+        let pkt_type = match conn.write_pkt_type(pid) {
+            Ok(v) => v,
+            Err(e) => {
+                debug!("[pid={pid}] no pkt type: {e}");
+                // empty frame and stream queue?
+                continue
+            },
+        };
+
+        let epoch = pkt_type.to_epoch().expect("to_epoch");
+        if pkt_type != packet::Type::Short || epoch != packet::Epoch::Application
+        {
+            debug!("RoundRobin called for pkt_type {pkt_type:?} and epoch {epoch:?}");
+        }
+
+        if pkt_type != packet::Type::Short {
+            //Only schedule on paths where we send 1-RTT packets; until then multipath is not enabled and we do not need to schedule anything!
+            continue;
+        }
+
+        //Process Lost Frames
+        //TODO: does this need to be done on all paths?? What about the epoch?
+        // super::process_lost_frames(conn, epoch);
+
+        let is_closing = conn.local_error().is_some();
+        let path = conn.paths.get(pid).expect(
+            "failed to get mutable best path after deriving scheduling decision",
+        );
+        let path_active = path.active();
+
+        let mut frame_sched_buf: VecDeque<Frame> = VecDeque::new();
+        //TODO: for some reason only tries to schedule some frames??
+        //What about congestion control?
+        //println!("trying to get frames to schedule now!");
+        while let Some(frame) =
+            cf_generator.get_next_control_frame(conn, pid, pkt_type, epoch)
+        {
+            //println!("I am trying to schedule a frame: {:?}", frame);
+            //TODO: only check frames that are congestion controlled
+            //cwnd_check
+            let frame_size = frame.wire_len();
+            // TODO: look at cwnd
+            //TODO: ignore when acks
+            trace!("[{pid}] Schedule {frame:?}");
+            frame_sched_buf.push_back(frame);
+        }
+
+        let mut stream_sched_buf: VecDeque<StreamData> = VecDeque::new();
+        //TODO: schedule stream data stuff as well, with congestion control in mind!
+        let mut stream_sizes = conn.streams.get_stream_sizes();
+        //println!("Stream_sizes: {:?}", stream_sizes);
+
+        // Push Crypto Frames: is not called as far as I can see
+        let crypto_space = conn.pkt_num_spaces.crypto.get_mut(epoch);
+        if crypto_space.crypto_stream.is_flushable() && path_active && !is_closing
+        {
+            let len = frame::MAX_CRYPTO_OVERHEAD; //TODO: change to something that makes sense
+            let frame = StreamData::Crypto { len };
+            stream_sched_buf.push_back(frame);
+            debug!("Pushed crypto frame");
+        }
+
+        //Push DGRAM Frames
+        // let max_dgram_len = conn.dgram_max_writable_len();
+        // let dgrams_to_emit = max_dgram_len.is_some();
+        // let stream_to_emit = conn.streams.has_flushable();
+
+        //TODO: think //about when to //send datagrams
+        // if do_dgram && path_active && !is_closing {
+        let dgram_send_queue_len = conn.dgram_send_queue.len();
+        if dgram_send_queue_len > 0 && send_pid == pid {
+            let frame = StreamData::Dgram { num: dgram_send_queue_len };
+            trace!("[{pid}] Schedule dgram {frame:?}");
+            stream_sched_buf.push_back(frame);
+            conn.scheduler.rr_state.prev_pid = send_pid;
+        } else {
+            trace!("[{pid}] Don't schedule dgram: queue_len={dgram_send_queue_len}, send_pid={send_pid}");
+        }
+
+        // TODO: also handle STREAM frames
+        let path = conn.paths.get_mut(pid).expect(
+            "failed to get mutable best path after deriving scheduling decision",
+        );
+        path.frame_sched_buf = Some(frame_sched_buf);
+        path.stream_sched_buf = Some(stream_sched_buf);
+    }
+
+    Ok(())
+}
+
+pub static ROUNDROBIN_FRAME: super::SchedulerFn = super::SchedulerFn::Frame(derive_scheduling_decision);
 
 pub static ROUNDROBIN_PACKET: super::SchedulerFn =
     super::SchedulerFn::Packet(get_best_path);

@@ -724,6 +724,8 @@ impl std::fmt::Display for PacketSchedulerAlgo {
 pub enum FrameSchedulerAlgo {
     /// MinRTT frame scheduler
     MinRTT = 0,
+    /// RoundRobin frame scheduler
+    RoundRobin = 1,
 }
 
 impl std::str::FromStr for FrameSchedulerAlgo {
@@ -732,6 +734,7 @@ impl std::str::FromStr for FrameSchedulerAlgo {
         use FrameSchedulerAlgo::*;
         match name {
             "minrtt" => Ok(MinRTT),
+            "roundrobin" => Ok(RoundRobin),
             _ => Err(crate::Error::MultipathScheduler),
         }
     }
@@ -742,6 +745,7 @@ impl std::fmt::Display for FrameSchedulerAlgo {
         use FrameSchedulerAlgo::*;
         match self {
             MinRTT => write!(f, "MinRTT"),
+            RoundRobin => write!(f, "RoundRobin"),
         }
     }
 }
@@ -832,6 +836,7 @@ impl From<FrameSchedulerAlgo> for &'static SchedulerFn {
     fn from(algo: FrameSchedulerAlgo) -> Self {
         match algo {
             FrameSchedulerAlgo::MinRTT => &minrtt::MINRTT_FRAME,
+            FrameSchedulerAlgo::RoundRobin => &roundrobin::ROUNDROBIN_FRAME,
         }
     }
 }

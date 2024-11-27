@@ -190,8 +190,7 @@ pub fn derive_scheduling_decision(
         let mut stream_sizes = conn.streams.get_stream_sizes();
         //println!("Stream_sizes: {:?}", stream_sizes);
 
-        // Push Crypto Frames
-
+        // Push Crypto Frames: is not called as far as I can see
         let crypto_space = conn.pkt_num_spaces.crypto.get_mut(epoch);
         if crypto_space.crypto_stream.is_flushable() && path_active && !is_closing
         {
@@ -237,9 +236,9 @@ pub fn derive_scheduling_decision(
                     sid,
                     (stream_size - send_len as u64, stream_off + send_len as u64),
                 );
+                debug!("noninc, pid={pid} cwnd={cwnd} scheduled {token:?}, size={stream_size}");
                 cwnd -= send_len;
                 stream_sched_buf.push_back(token);
-                //println!("scheduled to stream queue!");
 
                 if cwnd == 0 {
                     break 'outer;
@@ -269,6 +268,7 @@ pub fn derive_scheduling_decision(
                     sid,
                     (stream_size - send_len as u64, stream_off + send_len as u64),
                 );
+                debug!("inc, pid={pid} cwnd={cwnd} scheduled {token:?}, size={stream_size}");
                 cwnd -= send_len;
                 stream_sched_buf.push_back(token);
                 //println!("scheduled to stream queue!");

@@ -214,11 +214,15 @@ impl StreamMap {
     }
 
     pub fn get_stream_caps(&mut self) -> HashMap<u64, (usize, u64)> {
-        self.streams.iter().map(|s| (*s.0, (s.1.send.cap().unwrap_or_default(), s.1.send.off))).collect()
+        self.streams.iter()
+            .map(|s| (*s.0, (s.1.send.cap().unwrap_or_default(), s.1.send.off)))
+            .collect()
     }
 
     pub fn get_stream_sizes(&mut self) -> HashMap<u64, (u64, u64)> {
-        self.streams.iter().map(|(sid, stream)| (*sid, (stream.send.len, stream.send.off_front()))).collect()
+        self.streams.iter()
+            .map(|(sid, stream)| (*sid, (stream.send.len, stream.send.off_front())))
+            .collect()
     }
 
     //pub fn iter_vec_flushable<'a>(&'a self) -> Vec<(&u64, &Stream)> {
@@ -1420,6 +1424,8 @@ impl SendBuf {
                 None => break,
             };
 
+            buf.log();
+
             let buf_off = buf.off;
             let buf_pos = next_off - buf_off;
             let old_buf_pos = buf.pos;
@@ -1807,6 +1813,10 @@ impl RangeBuf {
     /// Returns the final offset of `self`.
     pub fn max_off(&self) -> u64 {
         self.off() + self.len() as u64
+    }
+
+    pub fn log(&self) {
+        trace!("rangeBuf len: len - (pos - start) = {} - ({} - {})", self.len, self.pos, self.start);
     }
 
     /// Returns the length of `self`.
