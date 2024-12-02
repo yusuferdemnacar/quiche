@@ -176,6 +176,7 @@ pub enum Frame {
 
     DatagramHeader {
         length: usize,
+        id: Option<u64>,
     },
 
     ACKMP {
@@ -834,7 +835,7 @@ impl Frame {
                 data.len() // data
             },
 
-            Frame::DatagramHeader { length } => {
+            Frame::DatagramHeader { length, ..} => {
                 1 + // frame type
                 2 + // length, always encode as 2-byte varint
                 *length // data
@@ -1091,13 +1092,15 @@ impl Frame {
 
             Frame::HandshakeDone => QuicFrame::HandshakeDone,
 
-            Frame::Datagram { data } => QuicFrame::Datagram {
+            Frame::Datagram { data  } => QuicFrame::Datagram {
                 length: data.len() as u64,
+                id: None,
                 raw: None,
             },
 
-            Frame::DatagramHeader { length } => QuicFrame::Datagram {
+            Frame::DatagramHeader { length, id } => QuicFrame::Datagram {
                 length: *length as u64,
+                id: *id,
                 raw: None,
             },
 
@@ -1320,8 +1323,11 @@ impl std::fmt::Debug for Frame {
                 write!(f, "DATAGRAM len={}", data.len())?;
             },
 
-            Frame::DatagramHeader { length } => {
+            Frame::DatagramHeader { length, id } => {
                 write!(f, "DATAGRAM len={length}")?;
+                if let Some(id) = id {
+                    write!(f, " id={id}")?;
+                }
             },
 
             Frame::ACKMP {

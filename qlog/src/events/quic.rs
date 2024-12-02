@@ -495,6 +495,7 @@ pub enum QuicFrame {
 
     Datagram {
         length: u64,
+        id: Option<u64>,
 
         raw: Option<Bytes>,
     },

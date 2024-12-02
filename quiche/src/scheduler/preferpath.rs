@@ -1,19 +1,17 @@
 use std::{
     collections::VecDeque,
-    time::{self, Duration},
+    time::{self, Duration, Instant},
 };
 
 use crate::{
-    frame::{self, Frame},
-    packet,
-    path::StreamData,
-    Connection,
+    frame::{self, Frame}, packet, path::StreamData, Connection, Error, Type
 };
 
 #[derive(Debug)]
 pub struct State {
     pub prefer_pid: usize,
     idle_timeout: Duration,
+    start_dgram_id: u64,
 }
 
 impl Default for State {
@@ -21,6 +19,7 @@ impl Default for State {
         Self {
             prefer_pid: 1,
             idle_timeout: Duration::from_millis(100),
+            start_dgram_id: 0,
         }
     }
 }
@@ -39,28 +38,42 @@ pub fn derive_scheduling_decision(
         .map(|(pid, _)| pid)
         .collect();
 
+    let preferred_pid = conn.scheduler.pp_state.prefer_pid;
+
+    let dgrams_early_retrans =
+        get_dgrams_early_retransmit(conn, preferred_pid, now);
+    if let Some(StreamData::Dgram { id: Some(id) }) = dgrams_early_retrans.last() {
+        info!(
+            "Early retransmit of dgrams {}->{id}: {:?}",
+            conn.scheduler.pp_state.start_dgram_id, dgrams_early_retrans
+        );
+        conn.scheduler.pp_state.start_dgram_id = *id;
+    }
+
     let is_closing = conn.local_error().is_some();
 
     let mut common_control_frames: VecDeque<Frame> = VecDeque::new();
 
-    // Schedule control frames
+    // Gather all control frames
     for pid in &all_pids {
         cf_generator.switch_path(); // Reset all path-related fields
 
-        //TODO: for some reason we are stuck in the handshake epoch
         let pkt_type = match conn.write_pkt_type(*pid) {
             Ok(v) => v,
-            Err(e) => {
-                debug!("[pid={pid}] no need to write a packet: {e}");
-                // empty frame and stream queue?
-                continue;
+            Err(e) if e == Error::Done => {
+                debug!("[pid={pid}] no need to write a packet, proceed with Short");
+                Type::Short
             },
+            Err(e) => {
+                error!("[pid={pid}] no need to write a packet: {e}");
+                // empty frame and stream queue?
+                continue
+            }
         };
 
         let epoch = pkt_type.to_epoch().expect("to_epoch");
-        if pkt_type != packet::Type::Short || epoch != packet::Epoch::Application
+        if epoch != packet::Epoch::Application
         {
-            // This is called
             debug!("[pid={pid}] called for pkt_type {pkt_type:?} and epoch {epoch:?}, continue");
             // Only schedule on paths where we send 1-RTT packets; until then multipath is not
             // enabled and we do not need to schedule anything!
@@ -85,22 +98,21 @@ pub fn derive_scheduling_decision(
         }
     }
 
-    // TODO:
+    // Send control frames on all paths
     for pid in &all_pids {
         let pkt_type = match conn.write_pkt_type(*pid) {
             Ok(v) => v,
-            Err(_e) => {
-                // debug!("[pid={pid}] no need to write a packet: {e}");
-                // empty frame and stream queue?
-                continue;
+            Err(e) if e == Error::Done => {
+                Type::Short
             },
+            Err(e) => {
+                continue
+            }
         };
 
         let epoch = pkt_type.to_epoch().expect("to_epoch");
 
-        if pkt_type != packet::Type::Short || epoch != packet::Epoch::Application
-        {
-            info!("[pid={pid}] called for pkt_type {pkt_type:?} and epoch {epoch:?}, continue");
+        if epoch != packet::Epoch::Application {
             // Only schedule on paths where we send 1-RTT packets; until then multipath is not
             // enabled and we do not need to schedule anything!
             continue;
@@ -110,7 +122,8 @@ pub fn derive_scheduling_decision(
             "failed to get mutable best path after deriving scheduling decision",
         );
 
-        let mut path_contrl_frames: VecDeque<Frame> = common_control_frames.clone();
+        let mut path_control_frames: VecDeque<Frame> =
+            common_control_frames.clone();
         let path_active = path.active();
 
         let idle_timeout = path
@@ -127,17 +140,29 @@ pub fn derive_scheduling_decision(
         if idle_timeout {
             // PING frame must fit
             // Only do this if pto_count is 0?
-            trace!("[{pid}] Ping since last sent {} ms ago", path.recovery.last_sent_of_ack_eliciting_pkt().unwrap().elapsed().as_millis());
-            path_contrl_frames.push_front(Frame::Ping);
+            trace!(
+                "[{pid}] Ping since last sent {} ms ago",
+                path.recovery
+                    .last_sent_of_ack_eliciting_pkt()
+                    .unwrap()
+                    .elapsed()
+                    .as_millis()
+            );
+            path_control_frames.push_front(Frame::Ping);
         }
 
         while let Some(frame) =
             cf_generator.get_path_specific(conn, *pid, pkt_type, epoch)
         {
-            path_contrl_frames.push_front(frame);
+            path_control_frames.push_front(frame);
         }
 
-        let mut stream_sched_buf: VecDeque<StreamData> = VecDeque::new();
+        let mut stream_sched_buf: VecDeque<StreamData> = if pid != &preferred_pid
+        {
+            VecDeque::from(dgrams_early_retrans.clone())
+        } else {
+            VecDeque::new()
+        };
         //TODO: schedule stream data stuff as well, with congestion control in mind!
 
         // Push Crypto Frames: is not called as far as I can see
@@ -154,15 +179,13 @@ pub fn derive_scheduling_decision(
         let path = conn.paths.get_mut(*pid).expect(
             "failed to get mutable best path after deriving scheduling decision",
         );
-        path.frame_sched_buf = Some(path_contrl_frames);
+        path.frame_sched_buf = Some(path_control_frames);
         path.stream_sched_buf = Some(stream_sched_buf);
     }
 
-    let next_dgram_len = conn.dgram_send_queue.peek_front_len();
-    let dgram_send_queue_len = conn.dgram_send_queue.len();
-
     // TODO: how are loss probes handled?
 
+    let next_dgram_len = conn.dgram_send_queue.peek_front_len();
     if is_closing || next_dgram_len.is_none() {
         // log::trace!("PreferPath: dgram_send_queue={dgram_send_queue_len}");
         return Ok(());
@@ -171,8 +194,6 @@ pub fn derive_scheduling_decision(
     // Usual overhead: 40 = 21 (QUIC header) + 3 (packet number) + 16 (crypto overhead)
     let next_dgram_len = next_dgram_len.unwrap();
     let min_cwnd = next_dgram_len + 21 + 4 + 16 + 10;
-
-    let preferred_pid = conn.scheduler.pp_state.prefer_pid;
 
     let alt_pid = conn
         .paths
@@ -186,10 +207,10 @@ pub fn derive_scheduling_decision(
         .map(|(pid, p)| (pid, p.recovery.rtt()));
 
     let use_preferred = if let Ok(p) = conn.paths.get(preferred_pid) {
-        let timeout = p.recovery.rtt()
-            + p.recovery.rttvar() * 4
-            + p.recovery.max_ack_delay;
-        let oldest_unacked_send_time = p.recovery.sent[packet::Epoch::Application]
+        let timeout =
+            p.recovery.rtt() + p.recovery.rttvar() * 4 + p.recovery.max_ack_delay;
+        let oldest_unacked_send_time = p.recovery.sent
+            [packet::Epoch::Application]
             .iter()
             .find(|s| s.ack_eliciting && s.time_acked.is_none())
             .map(|s| s.time_sent);
@@ -201,7 +222,6 @@ pub fn derive_scheduling_decision(
         let rtt_acceptable = alt_pid
             .map(|(_, rtt)| p.recovery.rtt() <= rtt * 10)
             .unwrap_or(true);
-
 
         let decision = p.active()
             && p.recovery.cwnd_available() >= min_cwnd
@@ -219,7 +239,6 @@ pub fn derive_scheduling_decision(
     };
 
     // TODO: schedule loss probes
-
     let send_pid = if use_preferred {
         Some(preferred_pid)
     } else {
@@ -238,22 +257,51 @@ pub fn derive_scheduling_decision(
 
         //TODO: think //about when to //send datagrams
         // if do_dgram && path_active && !is_closing {
-        let dgram_send_queue_len = conn.dgram_send_queue.len();
-        let frame = StreamData::Dgram {
-            num: dgram_send_queue_len,
-        };
 
         let mut stream_sched_buf = path
             .stream_sched_buf
             .take()
             .unwrap_or_else(|| VecDeque::new());
-        stream_sched_buf.push_back(frame);
+        for _ in 0..conn.dgram_send_queue.len() {
+            let frame = StreamData::Dgram { id: None };
+            stream_sched_buf.push_back(frame);
+        }
         path.stream_sched_buf = Some(stream_sched_buf);
     } else {
         warn!("Not picking path to send datagrams on");
     }
 
     Ok(())
+}
+
+// Find datagrams that are in-flight on the preferred path and that are not ACKed in time
+// on another path. Remember to update `conn.scheduler.pp_state.start_dgram_id`.
+fn get_dgrams_early_retransmit(
+    conn: &Connection, pid: usize, now: Instant,
+) -> Vec<StreamData> {
+    if let Ok(p) = conn.paths.get(pid) {
+        let timeout =
+            p.recovery.rtt() + p.recovery.rttvar() * 4 + p.recovery.max_ack_delay;
+        let start_dgram_id = conn.scheduler.pp_state.start_dgram_id;
+        p.recovery.sent[packet::Epoch::Application]
+            .iter()
+            .take_while(|s| s.time_sent < (now - timeout))
+            .filter(|s| s.ack_eliciting && s.time_acked.is_none())
+            .flat_map(|s| {
+                s.frames.iter().filter_map(|f| {
+                    if let Frame::DatagramHeader { id, .. } = f {
+                        Some(id)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .filter_map(|id| id.filter(|id| id > &start_dgram_id))
+            .map(|id| StreamData::Dgram { id: Some(id) })
+            .collect()
+    } else {
+        Vec::new()
+    }
 }
 
 pub static FRAME: super::SchedulerFn =

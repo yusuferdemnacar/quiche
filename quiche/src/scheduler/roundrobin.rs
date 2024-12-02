@@ -1,6 +1,5 @@
 use std::{collections::VecDeque, net::SocketAddr, time};
 
-
 use crate::{
     frame::{self, Frame},
     packet,
@@ -227,11 +226,11 @@ pub fn derive_scheduling_decision(
         // if do_dgram && path_active && !is_closing {
         let dgram_send_queue_len = conn.dgram_send_queue.len();
         if dgram_send_queue_len > 0 && send_pid == pid {
-            let frame = StreamData::Dgram {
-                num: dgram_send_queue_len,
-            };
-            trace!("[{pid}] Schedule dgram {frame:?}");
-            stream_sched_buf.push_back(frame);
+            for _ in 0..dgram_send_queue_len {
+                let frame = StreamData::Dgram { id: None };
+                trace!("[{pid}] Schedule dgram {frame:?}");
+                stream_sched_buf.push_back(frame);
+            }
             conn.scheduler.rr_state.prev_pid = send_pid;
         } else {
             trace!("[{pid}] Don't schedule dgram: queue_len={dgram_send_queue_len}, send_pid={send_pid}");

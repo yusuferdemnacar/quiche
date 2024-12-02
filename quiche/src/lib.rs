@@ -3194,6 +3194,12 @@ impl Connection {
                         self.dcid_seq_to_abandon.push_back(dcid_seq_num);
                     },
 
+                    frame::Frame::DatagramHeader { id, .. } => {
+                        if let Some(id) = id {
+                            self.dgram_send_queue.pop_cache(id);
+                        }
+                    },
+
                     _ => (),
                 }
             }
@@ -4611,7 +4617,7 @@ impl Connection {
                                 b.skip(hdr_len + len)?;
 
                                 let frame =
-                                    frame::Frame::DatagramHeader { length: len };
+                                    frame::Frame::DatagramHeader { length: len, id: None };
 
                                 if push_frame_to_pkt!(b, frames, frame, left) {
                                     ack_eliciting = true;
@@ -5011,7 +5017,7 @@ impl Connection {
         let pkt_type = match self.write_pkt_type(send_pid) {
             Ok(v) => v,
             Err(e) if e == Error::Done => {
-                trace!("write_pkt_type returned Done, proceed with Type Short / Epoch Application");
+                trace!("get_packet_for_path: write_pkt_type returned Done, proceed with Short");
                 Type::Short
             },
             Err(e) => return Err(e),
@@ -5175,8 +5181,6 @@ impl Connection {
         let mut challenge_data: Option<[u8; 8]> = None;
 
         if pkt_type != packet::Type::Short {
-
-
             //ACK frames
             if !multiple_application_data_pkt_num_spaces
                 && pkt_space.recv_pkt_need_ack.len() > 0
@@ -5397,13 +5401,13 @@ impl Connection {
 
                         if (hdr_len + len) <= left {
                             // Front of the queue fits this packet, send it.
-                            match self.dgram_send_queue.pop() {
+                            match self.dgram_send_queue.pop_with_id() {
                                 Some(data) => {
                                     let (mut dgram_hdr, mut dgram_payload) =
                                         b.split_at(hdr_off + hdr_len)?;
 
                                     dgram_payload.as_mut()[..len]
-                                        .copy_from_slice(&data);
+                                        .copy_from_slice(&data.1);
 
                                     dgram_hdr.skip(hdr_off)?;
 
@@ -5416,7 +5420,7 @@ impl Connection {
                                     b.skip(hdr_len + len)?;
 
                                     let frame =
-                                        frame::Frame::DatagramHeader { length: len };
+                                        frame::Frame::DatagramHeader { length: len, id: Some(data.0) };
 
                                     if push_frame_to_pkt!(b, frames, frame, left) {
                                         ack_eliciting = true;
@@ -5517,9 +5521,8 @@ impl Connection {
 
             self.emit_dgram = !dgram_emitted;
 
-        }
-        else {
-            //TODO: use scheduled data
+        } else {
+            // Write scheduled data. Only called for Short / Application packets.
             let path = self.paths.get_mut(send_pid)?;
             //NOTE: inefficient, could rewrite with a match and ifs later on...
             let mut frame_queue = path.frame_sched_buf.take().unwrap_or(VecDeque::new());
@@ -5527,7 +5530,6 @@ impl Connection {
 
             // Add frame from Frames Queue
             while let Some(frame) = frame_queue.pop_front() {
-
                 //NOTE: cloning is inefficient here; add check if packet has enough space left before
                 //cloning a copy/don't push and break
                 if push_frame_to_pkt!(b, frames, frame.clone(), left) {
@@ -5545,29 +5547,22 @@ impl Connection {
             path.frame_sched_buf = Some(frame_queue);
             //Add stream data from Data queue
 
-            //TODO: move and integrate somewhere where it makes sense!
-            let mut _dgram_emitted = false;
-
             //TODO: find better loop condition: rewrite to while let and integrate checks if enough
             //space is left in the body
             // let mut stream_items = stream_queue.len();
             // let stream_items = -1;
 
-            // trace!("[pid={send_pid}] begin: stream_queue={} left={left}", stream_queue.len());
+            // trace!("[pid={send_pid}] begin: stream_queue={stream_queue:?} left={left}");
+
+            // let correct_packet_type = pkt_type == packet::Type::Short || pkt_type == packet::Type::ZeroRTT;
+            // let send_data = correct_packet_type && !is_closing && path.active();
+            let send_data = !is_closing && path.active();
+
             'outer: while let Some(data) = stream_queue.pop_front() {
                 // trace!("[pid={send_pid}] stream_queue={}, data={data:?}, left={left}", stream_queue.len());
                 if left == 0 {
                     break;
                 }
-                // if stream_items == 0 {
-                //     stream_queue.push_front(data);
-                //     break;
-
-                // }
-                // stream_items -= 1;
-
-                let correct_packet_type = pkt_type == packet::Type::Short || pkt_type == packet::Type::ZeroRTT;
-                let send_data = correct_packet_type && !is_closing && path.active();
 
                 match data {
                     StreamData::Crypto{ len } => {
@@ -5617,24 +5612,27 @@ impl Connection {
                         }
                     },
 
-                    //TODO: understand and correct left> condition
-                    StreamData::Dgram { num } if send_data && left > frame::MAX_DGRAM_OVERHEAD => {
+                    StreamData::Dgram { id } if send_data => {
                         if let Some(max_dgram_payload) = max_dgram_len {
-                            let mut num = num;
-                            while let Some(len) = self.dgram_send_queue.peek_front_len() {
-                                if num == 0 {
-                                    break;
-                                }
-
+                            let len = if let Some(id) = id {
+                                self.dgram_send_queue.peek_cache_len(id)
+                            } else {
+                                self.dgram_send_queue.peek_front_len()
+                            };
+                            if let Some(len) = len {
                                 let hdr_off = b.off();
                                 let hdr_len = 1 + 2;
-
                                 if (hdr_len + len) <= left {
-                                    let data = self.dgram_send_queue.pop().expect("peek_front_len returned Some");
+                                    let data = if let Some(id) = id {
+                                        self.dgram_send_queue.get_cache(id).expect("peek_cache_len returned Some")
+                                    } else {
+                                        self.dgram_send_queue.pop_with_id().expect("peek_front_len returned Some")
+                                    };
+
                                     let (mut dgram_hdr, mut dgram_payload) = b.split_at(hdr_off + hdr_len,)?;
 
                                     dgram_payload.as_mut()[..len]
-                                        .copy_from_slice(&data);
+                                        .copy_from_slice(&data.1);
 
                                     dgram_hdr.skip(hdr_off)?;
 
@@ -5642,32 +5640,29 @@ impl Connection {
 
                                     b.skip(hdr_len + len)?;
 
-                                    let frame = frame::Frame::DatagramHeader { length: len };
+                                    // TODO: remove datagrams from cache on ACK and if they are marked "lost"
+                                    // TODO: in scheduler, traverse "sent" vec and look for datagramheader
+                                    // TODO: extend StreamData::Dgram to transmit explicit Dgram ids
+                                    let frame = frame::Frame::DatagramHeader { length: len, id: Some(data.0) };
 
                                     if push_frame_to_pkt!(b, frames, frame, left) {
                                         ack_eliciting = true;
                                         in_flight = true;
-                                        _dgram_emitted = true;
                                     } else {
-                                        let frame = StreamData::Dgram { num };
-                                        warn!("Failed to push, dropping dgram {frame:?}");
+                                        let frame = StreamData::Dgram { id };
+                                        warn!("Failed to push, pushing back {frame:?}");
                                         stream_queue.push_front(frame);
                                     }
-                                    num -= 1;
                                 } else if len > max_dgram_payload {
-                                    // Why was this here?
+                                    // Will never fit, drop it
                                     debug!("Invalid dgram queued with len>max: {len} > {max_dgram_payload}");
                                     self.dgram_send_queue.pop();
                                 } else {
-                                    trace!("Dgram does not fit, push back with num={num}");
+                                    let frame = StreamData::Dgram { id };
+                                    trace!("Dgram does not fit, push back: {frame:?}");
+                                    stream_queue.push_front(frame);
                                     break;
                                 }
-                            }
-                            if num > 0 {
-                                // Continue pushing Dgrams on the next call to get_packet_for_path
-                                let frame = StreamData::Dgram { num };
-                                stream_queue.push_front(frame);
-                                break 'outer;
                             }
                         }
                     },
@@ -5901,7 +5896,7 @@ impl Connection {
                     },
 
                     _ => {
-                        trace!("wildcare: break pushing StreamData ")
+                        trace!("wildcard: break pushing StreamData")
                         // trace!("Don't push back (wildcard): {data:?}");
                         // stream_queue.push_back(data);
                     },
@@ -6156,7 +6151,7 @@ impl Connection {
                         in_flight = true;
                         has_data = true;
                     },
-                    frame::Frame::DatagramHeader { length: _ } | frame::Frame::Ping => {
+                    frame::Frame::DatagramHeader { .. } | frame::Frame::Ping => {
                         ack_eliciting = true;
                         in_flight = true;
                         //TODO: context dependent! dgram_emitted = true;
@@ -6206,9 +6201,9 @@ impl Connection {
                 path.recovery.loss_probes[epoch].saturating_sub(1);
         }
 
-
         if frames.is_empty() {
             //No frames were there to send
+            trace!("frames.is_empty() -> Done");
             path.recovery.update_app_limited(false);
             return Err(Error::Done);
         }

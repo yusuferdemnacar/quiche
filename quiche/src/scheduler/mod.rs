@@ -796,7 +796,6 @@ pub struct Scheduler {
     pp_state: preferpath::State,
 }
 
-
 impl Scheduler {
     /// New multipath scheduler with algorithm
     pub fn new_with_algo(algo: SchedulerAlgo) -> Scheduler {

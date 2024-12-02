@@ -206,9 +206,10 @@ pub fn derive_scheduling_decision(
         //TODO: think //about when to //send datagrams
         let do_dgram = dgrams_to_emit && (conn.emit_dgram || !stream_to_emit);
         if do_dgram && path_active && !is_closing {
-            let num = conn.dgram_send_queue.len();
-            let frame = StreamData::Dgram { num };
-            stream_sched_buf.push_back(frame);
+            for _ in 0..conn.dgram_send_queue.len() {
+                let frame = StreamData::Dgram { id: None };
+                stream_sched_buf.push_back(frame);
+            }
         }
 
         //Push streams

@@ -147,7 +147,7 @@ fn on_packets_acked(
     r.congestion_window = max(r.congestion_window, initial_window(r));
 
     // Update bytes-in-flight
-    for pkt in packets {
+    for pkt in packets.drain(..) {
         r.bytes_in_flight = r.bytes_in_flight.saturating_sub(pkt.size);
     }
 

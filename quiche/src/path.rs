@@ -63,7 +63,7 @@ pub enum PathValidationState {
 }
 
 /// used for scheduling stream data
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum StreamData {
     /// to use emit method for a given Stream ID
     
@@ -74,7 +74,7 @@ pub enum StreamData {
     //reference
     Crypto { len: usize },
 
-    Dgram { num: usize },
+    Dgram { id: Option<u64> },
 
     /// to take data from the given RangeBuffer
     DupStream {
@@ -85,21 +85,20 @@ pub enum StreamData {
         sid: u64,
         off: u64,
         len: usize,
-
     }
 }
 
-impl fmt::Debug for StreamData {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            StreamData::Stream { sid, len } => f.debug_struct("Stream").field("sid", sid).field("len", len).finish(),
-            StreamData::DupStream { buf, sid } => f.debug_struct("DupStream").field("sid", sid).field("buf", buf).finish(),
-            StreamData::Crypto { len } => f.debug_struct("Crypto").field("len", len).finish(),
-            StreamData::Dgram { num } => f.debug_struct("Dgram").field("num", num).finish(),
-            StreamData::StreamOff { sid, off, len } => f.debug_struct("StreamOff").field("sid", sid).field("off", off).field("len", len).finish(),
-        }
-    }
-}
+// impl fmt::Debug for StreamData {
+//     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+//         match self {
+//             StreamData::Stream { sid, len } => f.debug_struct("Stream").field("sid", sid).field("len", len).finish(),
+//             StreamData::DupStream { buf, sid } => f.debug_struct("DupStream").field("sid", sid).field("buf", buf).finish(),
+//             StreamData::Crypto { len } => f.debug_struct("Crypto").field("len", len).finish(),
+//             StreamData::Dgram { num } => f.debug_struct("Dgram").field("num", num).finish(),
+//             StreamData::StreamOff { sid, off, len } => f.debug_struct("StreamOff").field("sid", sid).field("off", off).field("len", len).finish(),
+//         }
+//     }
+// }
 
 impl PathValidationState {
     #[cfg(feature = "ffi")]

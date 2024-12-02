@@ -27,15 +27,26 @@
 use crate::Error;
 use crate::Result;
 
+use std::collections::BTreeMap;
 use std::collections::VecDeque;
+
+// Maximum range between lowest and highest key in cache. Used to purge old dgrams
+// from the cache that have not been retransmitted.
+const DGRAM_CACHE_RANGE: u64 = 2000;
 
 /// Keeps track of DATAGRAM frames.
 #[derive(Default)]
 pub struct DatagramQueue {
-    queue: Option<VecDeque<Vec<u8>>>,
+    queue: Option<VecDeque<DatagramQueueElem>>,
     queue_max_len: usize,
     queue_bytes_size: usize,
+    next_id: u64,
+    // TODO: "expire" entries (purge fn) if datagram frames are lost (never ACKed)
+    // force decision when the frame is marked as lost?
+    cache: Option<BTreeMap<u64, Vec<u8>>>,
 }
+
+pub struct DatagramQueueElem(pub u64, pub Vec<u8>);
 
 impl DatagramQueue {
     pub fn new(queue_max_len: usize) -> Self {
@@ -43,6 +54,8 @@ impl DatagramQueue {
             queue: None,
             queue_bytes_size: 0,
             queue_max_len,
+            next_id: 0,
+            cache: None,
         }
     }
 
@@ -52,26 +65,28 @@ impl DatagramQueue {
         }
 
         self.queue_bytes_size += data.len();
+        let elem = DatagramQueueElem(self.next_id, data);
         self.queue
             .get_or_insert_with(Default::default)
-            .push_back(data);
+            .push_back(elem);
+        self.next_id += 1;
 
         Ok(())
     }
 
     pub fn peek_front_len(&self) -> Option<usize> {
-        self.queue.as_ref().and_then(|q| q.front().map(|d| d.len()))
+        self.queue.as_ref().and_then(|q| q.front().map(|d| d.1.len()))
     }
 
     pub fn peek_front_bytes(&self, buf: &mut [u8], len: usize) -> Result<usize> {
         match self.queue.as_ref().and_then(|q| q.front()) {
             Some(d) => {
-                let len = std::cmp::min(len, d.len());
+                let len = std::cmp::min(len, d.1.len());
                 if buf.len() < len {
                     return Err(Error::BufferTooShort);
                 }
 
-                buf[..len].copy_from_slice(&d[..len]);
+                buf[..len].copy_from_slice(&d.1[..len]);
                 Ok(len)
             },
 
@@ -80,12 +95,44 @@ impl DatagramQueue {
     }
 
     pub fn pop(&mut self) -> Option<Vec<u8>> {
+        self.pop_with_id().map(|d| d.1)
+    }
+
+    pub fn pop_with_id(&mut self) -> Option<DatagramQueueElem> {
         if let Some(d) = self.queue.as_mut().and_then(|q| q.pop_front()) {
-            self.queue_bytes_size = self.queue_bytes_size.saturating_sub(d.len());
+            self.queue_bytes_size = self.queue_bytes_size.saturating_sub(d.1.len());
+
+            let cache = self.cache.get_or_insert_with(Default::default);
+            cache.insert(d.0, d.1.clone());
+            
+            while cache.keys().max().unwrap_or(&0) - cache.keys().min().unwrap_or(&0) > DGRAM_CACHE_RANGE {
+                cache.pop_first();
+            }
+
             return Some(d);
         }
 
         None
+    }
+
+    pub fn get_cache(&self, id: u64) -> Option<DatagramQueueElem> {
+        if let Some(cache) = &self.cache {
+            cache.get_key_value(&id).map(|(k, v)| DatagramQueueElem(*k, v.clone()))
+        } else {
+            None
+        }
+    }
+
+    pub fn pop_cache(&mut self, id: u64) -> Option<Vec<u8>> {
+        self.cache.as_mut().and_then(|c| c.remove(&id))
+    }
+
+    pub fn peek_cache_len(&self, id: u64) -> Option<usize> {
+        if let Some(cache) = &self.cache {
+            cache.get(&id).map(|v| v.len())
+        } else {
+            None
+        }
     }
 
     pub fn has_pending(&self) -> bool {
@@ -94,8 +141,8 @@ impl DatagramQueue {
 
     pub fn purge<F: Fn(&[u8]) -> bool>(&mut self, f: F) {
         if let Some(q) = self.queue.as_mut() {
-            q.retain(|d| !f(d));
-            self.queue_bytes_size = q.iter().fold(0, |total, d| total + d.len());
+            q.retain(|d| !f(&d.1));
+            self.queue_bytes_size = q.iter().fold(0, |total, d| total + d.1.len());
         }
     }
 
