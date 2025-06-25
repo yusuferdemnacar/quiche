@@ -5407,7 +5407,7 @@ impl Connection {
                                         b.split_at(hdr_off + hdr_len)?;
 
                                     dgram_payload.as_mut()[..len]
-                                        .copy_from_slice(&data.1);
+                                        .copy_from_slice(&data.data);
 
                                     dgram_hdr.skip(hdr_off)?;
 
@@ -5420,7 +5420,7 @@ impl Connection {
                                     b.skip(hdr_len + len)?;
 
                                     let frame =
-                                        frame::Frame::DatagramHeader { length: len, id: Some(data.0) };
+                                        frame::Frame::DatagramHeader { length: len, id: Some(data.id) };
 
                                     if push_frame_to_pkt!(b, frames, frame, left) {
                                         ack_eliciting = true;
@@ -5615,7 +5615,7 @@ impl Connection {
                     StreamData::Dgram { id } if send_data => {
                         if let Some(max_dgram_payload) = max_dgram_len {
                             let len = if let Some(id) = id {
-                                self.dgram_send_queue.peek_cache_len(id)
+                                self.dgram_send_queue.peek_id_len(id)
                             } else {
                                 self.dgram_send_queue.peek_front_len()
                             };
@@ -5624,7 +5624,9 @@ impl Connection {
                                 let hdr_len = 1 + 2;
                                 if (hdr_len + len) <= left {
                                     let data = if let Some(id) = id {
-                                        self.dgram_send_queue.get_cache(id).expect("peek_cache_len returned Some")
+                                        let e = self.dgram_send_queue.get_id(id).expect("peek_id_len returned Some");
+                                        assert!(e.id == id);
+                                        e
                                     } else {
                                         self.dgram_send_queue.pop_with_id().expect("peek_front_len returned Some")
                                     };
@@ -5632,7 +5634,7 @@ impl Connection {
                                     let (mut dgram_hdr, mut dgram_payload) = b.split_at(hdr_off + hdr_len,)?;
 
                                     dgram_payload.as_mut()[..len]
-                                        .copy_from_slice(&data.1);
+                                        .copy_from_slice(&data.data);
 
                                     dgram_hdr.skip(hdr_off)?;
 
@@ -5640,10 +5642,7 @@ impl Connection {
 
                                     b.skip(hdr_len + len)?;
 
-                                    // TODO: remove datagrams from cache on ACK and if they are marked "lost"
-                                    // TODO: in scheduler, traverse "sent" vec and look for datagramheader
-                                    // TODO: extend StreamData::Dgram to transmit explicit Dgram ids
-                                    let frame = frame::Frame::DatagramHeader { length: len, id: Some(data.0) };
+                                    let frame = frame::Frame::DatagramHeader { length: len, id: Some(data.id) };
 
                                     if push_frame_to_pkt!(b, frames, frame, left) {
                                         ack_eliciting = true;
@@ -5663,6 +5662,8 @@ impl Connection {
                                     stream_queue.push_front(frame);
                                     break;
                                 }
+                            } else {
+                                warn!("Failed to get dgram for id={id:?}");
                             }
                         }
                     },
@@ -7385,6 +7386,11 @@ impl Connection {
     /// # Ok::<(), quiche::Error>(())
     /// ```
     pub fn dgram_send(&mut self, buf: &[u8]) -> Result<()> {
+        self.dgram_send_to_flow(buf, 0)
+    }
+
+    /// Same as `dgram_send()` but with datagram queue id
+    pub fn dgram_send_to_flow(&mut self, buf: &[u8], flow: u64) -> Result<()> {
         let max_payload_len = match self.dgram_max_writable_len() {
             Some(v) => v,
 
@@ -7395,7 +7401,7 @@ impl Connection {
             return Err(Error::BufferTooShort);
         }
 
-        self.dgram_send_queue.push(buf.to_vec())?;
+        self.dgram_send_queue.push_to_flow(buf.to_vec(), flow)?;
 
         let active_path = self.paths.get_active_mut()?;
 

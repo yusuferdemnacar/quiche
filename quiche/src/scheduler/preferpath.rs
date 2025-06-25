@@ -43,7 +43,7 @@ pub fn derive_scheduling_decision(
     let dgrams_early_retrans =
         get_dgrams_early_retransmit(conn, preferred_pid, now);
     if let Some(StreamData::Dgram { id: Some(id) }) = dgrams_early_retrans.last() {
-        info!(
+        trace!(
             "Early retransmit of dgrams {}->{id}: {:?}",
             conn.scheduler.pp_state.start_dgram_id, dgrams_early_retrans
         );
@@ -268,7 +268,7 @@ pub fn derive_scheduling_decision(
         }
         path.stream_sched_buf = Some(stream_sched_buf);
     } else {
-        warn!("Not picking path to send datagrams on");
+        warn!("Not picking path to send queued datagrams on");
     }
 
     Ok(())

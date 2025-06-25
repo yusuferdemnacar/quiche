@@ -739,8 +739,10 @@ pub enum FrameSchedulerAlgo {
     MinRTT = 0,
     /// RoundRobin frame scheduler
     RoundRobin = 1,
-    /// PreferPath frame Scheduler
+    /// PreferPath frame scheduler
     PreferPath = 2,
+    /// Multipath proxy frame scheduler
+    Proxy = 3,
 }
 
 impl std::str::FromStr for FrameSchedulerAlgo {
@@ -754,6 +756,7 @@ impl std::str::FromStr for FrameSchedulerAlgo {
             "round-robin" => Ok(RoundRobin),
             "preferpath" => Ok(PreferPath),
             "prefer-path" => Ok(PreferPath),
+            "proxy" => Ok(Proxy),
             _ => Err(crate::Error::MultipathScheduler),
         }
     }
@@ -766,6 +769,7 @@ impl std::fmt::Display for FrameSchedulerAlgo {
             MinRTT => write!(f, "MinRTT"),
             RoundRobin => write!(f, "RoundRobin"),
             PreferPath => write!(f, "PreferPath"),
+            Proxy => write!(f, "Proxy"),
         }
     }
 }
@@ -794,6 +798,8 @@ pub struct Scheduler {
     rr_state: roundrobin::State,
 
     pp_state: preferpath::State,
+
+    proxy_state: proxy::State,
 }
 
 impl Scheduler {
@@ -804,6 +810,7 @@ impl Scheduler {
             sched_fn: algo.into(),
             rr_state: roundrobin::State::default(),
             pp_state: preferpath::State::default(),
+            proxy_state: proxy::State::default(),
         }
     }
 
@@ -879,6 +886,7 @@ impl From<FrameSchedulerAlgo> for &'static SchedulerFn {
             FrameSchedulerAlgo::MinRTT => &minrtt::FRAME,
             FrameSchedulerAlgo::RoundRobin => &roundrobin::FRAME,
             FrameSchedulerAlgo::PreferPath => &preferpath::FRAME,
+            FrameSchedulerAlgo::Proxy => &proxy::FRAME,
         }
     }
 }
@@ -890,6 +898,7 @@ mod minrtt;
 // mod redundant;
 mod preferpath;
 mod roundrobin;
+mod proxy;
 
 #[cfg(test)]
 mod tests {}
