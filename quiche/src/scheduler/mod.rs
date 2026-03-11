@@ -743,6 +743,8 @@ pub enum FrameSchedulerAlgo {
     PreferPath = 2,
     /// Multipath proxy frame scheduler
     Proxy = 3,
+
+    ECF = 4,
 }
 
 impl std::str::FromStr for FrameSchedulerAlgo {
@@ -757,6 +759,7 @@ impl std::str::FromStr for FrameSchedulerAlgo {
             "preferpath" => Ok(PreferPath),
             "prefer-path" => Ok(PreferPath),
             "proxy" => Ok(Proxy),
+            "ecf" => Ok(ECF),
             _ => Err(crate::Error::MultipathScheduler),
         }
     }
@@ -770,83 +773,8 @@ impl std::fmt::Display for FrameSchedulerAlgo {
             RoundRobin => write!(f, "RoundRobin"),
             PreferPath => write!(f, "PreferPath"),
             Proxy => write!(f, "Proxy"),
+            ECF => write!(f, "ECF"),
         }
-    }
-}
-
-/// Select usage of a packet or a frame multipath scheduler.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum SchedulerAlgo {
-    /// Use a packet multipath scheduler
-    PacketScheduler(PacketSchedulerAlgo),
-    /// Use a frame multipath scheduler
-    FrameScheduler(FrameSchedulerAlgo),
-}
-
-impl Default for SchedulerAlgo {
-    fn default() -> Self {
-        SchedulerAlgo::PacketScheduler(PacketSchedulerAlgo::MinRTT)
-    }
-}
-
-/// The multipath scheduler
-pub struct Scheduler {
-    algo: SchedulerAlgo,
-
-    pub(crate) sched_fn: &'static SchedulerFn,
-
-    rr_state: roundrobin::State,
-
-    pp_state: preferpath::State,
-
-    proxy_state: proxy::State,
-}
-
-impl Scheduler {
-    /// New multipath scheduler with algorithm
-    pub fn new_with_algo(algo: SchedulerAlgo) -> Scheduler {
-        Scheduler {
-            algo,
-            sched_fn: algo.into(),
-            rr_state: roundrobin::State::default(),
-            pp_state: preferpath::State::default(),
-            proxy_state: proxy::State::default(),
-        }
-    }
-
-    /// A packet multipath scheduler algorithm is in use
-    pub fn is_packet_algo(&self) -> bool {
-        if let SchedulerFn::Packet(_) = self.sched_fn {
-            true
-        } else {
-            false
-        }
-    }
-
-    /// A frame multipath scheduler algorithm is in use
-    pub fn is_frame_algo(&self) -> bool {
-        if let SchedulerFn::Frame(_) = self.sched_fn {
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Set the preferred path by pid if the PreferPath scheduler is in use.
-    pub fn set_preferred_path(&mut self, pid: usize) -> crate::Result<()> {
-        let pp_used = match self.algo {
-            SchedulerAlgo::FrameScheduler(algo) => match algo {
-                FrameSchedulerAlgo::PreferPath => true,
-                _ => false,
-            },
-            _ => false,
-        };
-        if !pp_used {
-            return Err(Error::MultipathScheduler);
-        }
-        trace!("Preferring path {pid}");
-        self.pp_state.prefer_pid = pid;
-        Ok(())
     }
 }
 
@@ -887,9 +815,90 @@ impl From<FrameSchedulerAlgo> for &'static SchedulerFn {
             FrameSchedulerAlgo::RoundRobin => &roundrobin::FRAME,
             FrameSchedulerAlgo::PreferPath => &preferpath::FRAME,
             FrameSchedulerAlgo::Proxy => &proxy::FRAME,
+            FrameSchedulerAlgo::ECF => &ecf::FRAME,
         }
     }
 }
+
+/// Select usage of a packet or a frame multipath scheduler.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum SchedulerAlgo {
+    /// Use a packet multipath scheduler
+    PacketScheduler(PacketSchedulerAlgo),
+    /// Use a frame multipath scheduler
+    FrameScheduler(FrameSchedulerAlgo),
+}
+
+impl Default for SchedulerAlgo {
+    fn default() -> Self {
+        SchedulerAlgo::PacketScheduler(PacketSchedulerAlgo::MinRTT)
+    }
+}
+
+/// The multipath scheduler
+pub struct Scheduler {
+    algo: SchedulerAlgo,
+
+    pub(crate) sched_fn: &'static SchedulerFn,
+
+    rr_state: roundrobin::State,
+
+    pp_state: preferpath::State,
+
+    proxy_state: proxy::State,
+
+    ecf_state: ecf::State,
+}
+
+impl Scheduler {
+    /// New multipath scheduler with algorithm
+    pub fn new_with_algo(algo: SchedulerAlgo) -> Scheduler {
+        Scheduler {
+            algo,
+            sched_fn: algo.into(),
+            rr_state: roundrobin::State::default(),
+            pp_state: preferpath::State::default(),
+            proxy_state: proxy::State::default(),
+            ecf_state: ecf::State::default(),
+        }
+    }
+
+    /// A packet multipath scheduler algorithm is in use
+    pub fn is_packet_algo(&self) -> bool {
+        if let SchedulerFn::Packet(_) = self.sched_fn {
+            true
+        } else {
+            false
+        }
+    }
+
+    /// A frame multipath scheduler algorithm is in use
+    pub fn is_frame_algo(&self) -> bool {
+        if let SchedulerFn::Frame(_) = self.sched_fn {
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Set the preferred path by pid if the PreferPath scheduler is in use.
+    pub fn set_preferred_path(&mut self, pid: usize) -> crate::Result<()> {
+        let pp_used = match self.algo {
+            SchedulerAlgo::FrameScheduler(algo) => match algo {
+                FrameSchedulerAlgo::PreferPath => true,
+                _ => false,
+            },
+            _ => false,
+        };
+        if !pp_used {
+            return Err(Error::MultipathScheduler);
+        }
+        trace!("Preferring path {pid}");
+        self.pp_state.prefer_pid = pid;
+        Ok(())
+    }
+}
+
 
 // mod bestpath;
 // mod blest;
@@ -899,6 +908,7 @@ mod minrtt;
 mod preferpath;
 mod roundrobin;
 mod proxy;
+mod ecf;
 
 #[cfg(test)]
 mod tests {}

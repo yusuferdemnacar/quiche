@@ -68,7 +68,7 @@ pub enum StreamData {
     /// to use emit method for a given Stream ID
     
     Stream {
-        sid: usize,
+        sid: u64,
         len: usize,
     }, //NOTE: possibly change sid to SendBuf Struct/StreamStruct
     //reference
@@ -79,7 +79,7 @@ pub enum StreamData {
     /// to take data from the given RangeBuffer
     DupStream {
         buf: crate::stream::RangeBuf,
-        sid: usize,
+        sid: u64,
     },
     StreamOff {
         sid: u64,
