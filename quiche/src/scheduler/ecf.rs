@@ -217,19 +217,19 @@ fn frame_scheduler(
                 
                 // TODO fix: coalescing causes perf to drop dramatically; the token is probably not pushed back if the length is not fully used.
                 // Try to merge into previous token; no difference in functionality
-                // if let Some(prev_token) = queue.back_mut() {
-                //     if let StreamData::Stream { sid, len } = prev_token  {
-                //         if token_sid == *sid {
-                //             *len += token_len;
-                //         }
-                //     }
-                // } else {
+                if let Some(prev_token) = queue.back_mut() {
+                    if let StreamData::Stream { sid, len } = prev_token  {
+                        if token_sid == *sid {
+                            *len += token_len;
+                        }
+                    }
+                } else {
                     let token = StreamData::Stream {
                         sid: token_sid,
                         len: token_len,
                     };
                     queue.push_back(token);
-                // }
+                }
 
 
                 if matches!(path_type, PathType::SLOW) && path.cwnd_av == 0 {

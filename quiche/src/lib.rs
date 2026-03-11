@@ -5524,7 +5524,6 @@ impl Connection {
         } else {
             // Write scheduled data. Only called for Short / Application packets.
             let path = self.paths.get_mut(send_pid)?;
-            //NOTE: inefficient, could rewrite with a match and ifs later on...
             let mut frame_queue = path.frame_sched_buf.take().unwrap_or(VecDeque::new());
             let mut stream_queue = path.stream_sched_buf.take().unwrap_or(VecDeque::new());
 
@@ -5552,19 +5551,21 @@ impl Connection {
             // let mut stream_items = stream_queue.len();
             // let stream_items = -1;
 
-            // trace!("[pid={send_pid}] begin: stream_queue={stream_queue:?} left={left}");
+            // trace!("[pid={send_pid}] begin: stream_queue={stream_queue:?} left={left}B");
 
             // let correct_packet_type = pkt_type == packet::Type::Short || pkt_type == packet::Type::ZeroRTT;
             // let send_data = correct_packet_type && !is_closing && path.active();
             let send_data = !is_closing && path.active();
 
-            'outer: while let Some(data) = stream_queue.pop_front() {
-                // trace!("[pid={send_pid}] stream_queue={}, data={data:?}, left={left}", stream_queue.len());
+            'outer: while let Some(token) = stream_queue.pop_front() {
+                trace!("[pid={send_pid}] token={token:?}, {} tokens queued, packet left={left}B", stream_queue.len());
                 if left == 0 {
+                    // Couldn't process this token -> push it back for the next packet.
+                    stream_queue.push_front(token);
                     break;
                 }
 
-                match data {
+                match token {
                     StreamData::Crypto{ len } => {
                         //let crypto_space = self.pkt_num_spaces.crypto.get_mut(epoch);
                         let crypto_off =
@@ -5669,10 +5670,16 @@ impl Connection {
                     },
 
                     //TODO: add !dgram_emitted?
-                    StreamData::Stream { sid, len } if send_data && (consider_standby_paths || !path.is_standby()) => {
+                    StreamData::Stream { sid, len: len_to_write } if send_data && (consider_standby_paths || !path.is_standby()) => {
+                        if len_to_write == 0 {
+                            // Drop the token
+                            continue;
+                        }
+
                         let stream = match self.streams.get_mut(sid as u64) {
                             Some(v) if !v.send.is_stopped() => v,
                             _ => {
+                                // Drop the token: stream can't be sent
                                 continue;
                             },
                         };
@@ -5698,17 +5705,15 @@ impl Connection {
                             octets::varint_len(stream_off) + // offset
                             2; // length, always encode as 2-byte varint
 
-                        let mut max_len = match left.checked_sub(hdr_len) {
-                            Some(v) => v,
-                            None => {
-                                //self.streams.remove_flushable();
-                                continue;
-                            },
-                        };
-
-                        if len != 0 {
-                            max_len = cmp::min(len, max_len);
-                        }
+                        // let mut max_len = match left.checked_sub(hdr_len) {
+                        //     Some(v) => v,
+                        //     None => {
+                        //         //self.streams.remove_flushable();
+                        //         continue;
+                        //     },
+                        // };
+                        let mut max_len = left.saturating_sub(hdr_len);
+                        max_len = cmp::min(len_to_write, max_len);
 
                         let (mut stream_hdr, mut stream_payload) =
                             b.split_at(hdr_off + hdr_len)?;
@@ -5717,6 +5722,20 @@ impl Connection {
                         let (len, fin) = stream
                             .send
                             .emit(&mut stream_payload.as_mut()[..max_len])?;
+
+                        if len < len_to_write {
+                            let token = StreamData::Stream{
+                                sid,
+                                len: len_to_write - len
+                            };
+                            // trace!("[pid={send_pid}] Push back Stream {token:?}, consumed {len} B");
+                            stream_queue.push_front(token);
+                        }
+
+                        if len == 0 {
+                            // No further data fits into this packet.
+                            break;
+                        }
 
                         // Encode the frame's header.
                         //
@@ -5841,7 +5860,7 @@ impl Connection {
                                     off,
                                     len: len_to_write,
                                 };
-                                trace!("[pid={send_pid}] Push back StreamOff since left={left} < hdr_len={hdr_len}");
+                                // trace!("[pid={send_pid}] Push back StreamOff since left={left} < hdr_len={hdr_len}");
                                 stream_queue.push_front(e);
                                 continue;
                             },
@@ -5885,19 +5904,18 @@ impl Connection {
                         }
 
                         if len < len_to_write {
-                            let e = StreamData::StreamOff{
+                            let token = StreamData::StreamOff{
                                 sid,
                                 off: off + len as u64,
                                 len: len_to_write - len
                             };
-                            trace!("[pid={send_pid}] Push back StreamOff {e:?}");
-                            stream_queue.push_front(e);
+                            // trace!("[pid={send_pid}] Push back StreamOff {token:?}, consumed {len} B");
+                            stream_queue.push_front(token);
                         }
-
                     },
 
-                    _ => {
-                        trace!("wildcard: break pushing StreamData")
+                    other => {
+                        trace!("wildcard matched {other:?}: break pushing StreamData, send_data={send_data}");
                         // trace!("Don't push back (wildcard): {data:?}");
                         // stream_queue.push_back(data);
                     },
@@ -5905,6 +5923,7 @@ impl Connection {
             }
 
             path.stream_sched_buf = Some(stream_queue);
+            trace!("[pid={send_pid}] pushed back stream_sched_buf: {:?}", path.stream_sched_buf);
             //Apply state updates before giving away frames Vector
             //let update = generate_state_update(&frames, self, now, send_pid);
             //ack_eliciting = update.ack_eliciting;
@@ -6204,7 +6223,7 @@ impl Connection {
 
         if frames.is_empty() {
             //No frames were there to send
-            trace!("frames.is_empty() -> Done");
+            // trace!("[pid={send_pid}] frames.is_empty() -> Done");
             path.recovery.update_app_limited(false);
             return Err(Error::Done);
         }
