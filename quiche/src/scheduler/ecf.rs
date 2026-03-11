@@ -75,7 +75,7 @@ fn path_has_pto(conn: &Connection, pid: usize) -> bool {
 }
 
 fn frame_scheduler(
-    conn: &mut Connection, now: time::Instant,
+    conn: &mut Connection, _now: time::Instant,
 ) -> crate::Result<()> {
     let mut cf_generator = super::ControlFrameConstructor::new(conn);
 

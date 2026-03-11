@@ -2339,7 +2339,7 @@ impl Connection {
 
                         self.closed = true;
                     }
-
+                    trace!("recv: recv_single returned Error::Done, advancing by {left}");
                     left
                 },
 
@@ -5174,7 +5174,8 @@ impl Connection {
             path.recovery.cwnd_available().saturating_sub(overhead);
 
         let left_before_packing_ack_frame = left;
-        left = cmp::min(left, cwnd_available);
+        // This was present: APPLICATION_CLOSE and ACK don't count as "in-flight" and therefore not against the cwnd; any problems from commenting it out?
+        // left = cmp::min(left, cwnd_available);
 
         let mut frames: SmallVec<[frame::Frame; 1]> = SmallVec::new();
 
@@ -5208,8 +5209,6 @@ impl Connection {
                         pkt_space.ack_elicited = false;
                     }
                 }
-
-
             }
 
             //ACKMP frames
@@ -5310,9 +5309,7 @@ impl Connection {
                         }
                     }
                 }
-
             }
-
 
             let path = self.paths.get_mut(send_pid)?;
             left = cmp::min(left, cwnd_available.saturating_sub(left_before_packing_ack_frame - left));
@@ -5536,7 +5533,7 @@ impl Connection {
                 } else {
                     // packet is full
                     // retain frame for the next packet
-                    trace!("[pid={send_pid}] Failed to push {frame:?}, left={left}, cwnd {}/{}",
+                    trace!("[pid={send_pid}] Failed to push {frame:?}, left={left}, cwnd {}/{}, frames in pkt={frames:?}",
                         path.recovery.cwnd_available(), path.recovery.cwnd());
                     frame_queue.push_front(frame);
                     break;
