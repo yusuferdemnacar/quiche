@@ -4994,6 +4994,22 @@ impl Connection {
         self.paths.iter().map(|(pid, path)| (pid, path.local_addr(), path.peer_addr())).collect()
     }
 
+
+    /// Send function to use when using a Multipath frame scheduler.
+    pub fn send_scheduled_frames(&mut self, out: &mut [u8], send_pid: usize) -> Result<(usize, SendInfo)> {
+        let pkt_type = self.write_pkt_type(send_pid);
+        // trace!("send_scheduled_frames({send_pid}): pkt_type={pkt_type:?}");
+        match pkt_type {
+            Ok(Type::Short) => self.get_packet_for_path(out, send_pid, false, time::Instant::now()).map(|(_, n, i)| (n, i)),
+            Ok(_) => {
+                let path = self.paths.get(send_pid)?;
+                self.send_on_path(out, Some(path.local_addr()), Some(path.peer_addr()))
+            },
+            Err(e) => Err(e)
+        }
+
+    }
+
     /// Generates a packet for a given path. Needs to be called repeatedly for all paths, until
     /// Err::Done is returned
     pub fn get_packet_for_path(

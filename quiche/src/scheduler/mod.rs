@@ -865,20 +865,12 @@ impl Scheduler {
 
     /// A packet multipath scheduler algorithm is in use
     pub fn is_packet_algo(&self) -> bool {
-        if let SchedulerFn::Packet(_) = self.sched_fn {
-            true
-        } else {
-            false
-        }
+        matches!(self.sched_fn, SchedulerFn::Packet(_))
     }
 
     /// A frame multipath scheduler algorithm is in use
     pub fn is_frame_algo(&self) -> bool {
-        if let SchedulerFn::Frame(_) = self.sched_fn {
-            true
-        } else {
-            false
-        }
+        matches!(self.sched_fn, SchedulerFn::Frame(_))
     }
 
     /// Set the preferred path by pid if the PreferPath scheduler is in use.

@@ -1,5 +1,7 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque}, fmt::Debug, time, u64
+    collections::{HashMap, HashSet, VecDeque},
+    fmt::Debug,
+    time, u64,
 };
 
 use libc::LOG_NDELAY;
@@ -42,7 +44,11 @@ impl PathInfo {
 
 impl std::fmt::Display for PathInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "P[{}]{{ cwnd {}/{} rtt {} }}", self.pid, self.cwnd_av, self.cwnd, self.rtt)
+        write!(
+            f,
+            "P[{}]{{ cwnd {}/{} rtt {} }}",
+            self.pid, self.cwnd_av, self.cwnd, self.rtt
+        )
     }
 }
 
@@ -180,7 +186,6 @@ fn frame_scheduler(
             &pf,
             &ps,
         );
-        // trace!("ecf -> {result:?}");
         if log_enabled!(log::Level::Trace) {
             let ps_str = match ps {
                 Some(ref v) => format!("Some({v})"),
@@ -213,12 +218,17 @@ fn frame_scheduler(
 
                 let token_sid = stream_id;
                 let token_len = L as usize;
-                let queue = conn.paths.get_mut(path.pid).unwrap().stream_sched_buf.get_or_insert(VecDeque::new());
-                
+                let queue = conn
+                    .paths
+                    .get_mut(path.pid)
+                    .unwrap()
+                    .stream_sched_buf
+                    .get_or_insert(VecDeque::new());
+
                 // TODO fix: coalescing causes perf to drop dramatically; the token is probably not pushed back if the length is not fully used.
                 // Try to merge into previous token; no difference in functionality
                 if let Some(prev_token) = queue.back_mut() {
-                    if let StreamData::Stream { sid, len } = prev_token  {
+                    if let StreamData::Stream { sid, len } = prev_token {
                         if token_sid == *sid {
                             *len += token_len;
                         }
@@ -230,7 +240,6 @@ fn frame_scheduler(
                     };
                     queue.push_back(token);
                 }
-
 
                 if matches!(path_type, PathType::SLOW) && path.cwnd_av == 0 {
                     // TODO: should recalculate the slowest path; this only works for the case of two paths.
@@ -284,9 +293,9 @@ fn ecf(
             // stream_size is smaller than L, i.e., fits into a single packet
             *stream_size
         } else {
-            let weight = 1 / stream_ids.len(); // Weight of all streams is equal
-            let g = (1 - weight) / weight;
-            L * (g as u64 * (left - 1) + left)
+            let weight = 1.0 / stream_ids.len() as f64; // Weight of all streams is equal
+            let g = (1.0 - weight) / weight;
+            (L as f64 * (g * (left - 1) as f64 + left as f64)) as u64
         };
 
         let n = 1 + (k / pf.cwnd);
@@ -295,6 +304,12 @@ fn ecf(
         } else {
             0
         };
+        trace!("ECF_fn: stream_id={stream_id} left={left} k={k} n={n} beta={beta} {} < {} -> {} >= {}",
+            n as u64 * pf.rtt < (1 + beta),
+            (1 + beta) * (ps.rtt + delta),
+            (k / ps.cwnd) * ps.rtt,
+            2 * pf.rtt + delta
+        );
         if n as u64 * pf.rtt < (1 + beta) * (ps.rtt + delta) {
             if (k / ps.cwnd) * ps.rtt >= 2 * pf.rtt + delta {
                 conn.scheduler.ecf_state.waiting.insert(stream_id);
@@ -309,45 +324,4 @@ fn ecf(
     }
 
     None
-}
-
-fn find_stream_higher_than(conn: &Connection, stream_id: u64) -> Option<u64> {
-    conn.streams
-        .flushable
-        .iter()
-        .filter_map(|(_, (a, b))| {
-            let a_min =
-                a.iter().filter(|id| id.0 > stream_id).map(|id| id.0).min();
-            let b_min = b.iter().filter(|id| **id > stream_id).min();
-            let min_id = std::cmp::min(
-                a_min.unwrap_or(stream_id),
-                *b_min.unwrap_or(&stream_id),
-            );
-            if min_id == stream_id {
-                None
-            } else {
-                Some(min_id)
-            }
-        })
-        .min()
-}
-
-fn find_stream_min(conn: &Connection) -> Option<u64> {
-    conn.streams
-        .flushable
-        .iter()
-        .filter_map(|(_, (a, b))| {
-            let a_min = a.iter().map(|id| id.0).min();
-            let b_min = b.iter().min();
-            let min_id = std::cmp::min(
-                a_min.unwrap_or(u64::MAX),
-                *b_min.unwrap_or(&u64::MAX),
-            );
-            if min_id == u64::MAX {
-                None
-            } else {
-                Some(min_id)
-            }
-        })
-        .min()
 }
