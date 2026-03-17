@@ -15,18 +15,14 @@ use crate::SendInstructions;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::net::SocketAddr;
-use std::time;
 use std::time::Duration;
 use std::time::Instant;
 
-/// 3 = max paths
-pub type SchedulingDecisions = [u64; 3];
-
-/// "Legacy" scheduling interface
+/// Selects the path of the next packet
 pub trait PacketScheduler: Debug + Send + Sync {
-    ///
-    fn get_best_path<'a>(
-        &mut self, conn: &'a mut Connection,
+    /// Use the scheduler to get the next path
+    fn get_best_path(
+        &mut self, conn: &mut Connection,
     ) -> Option<(SocketAddr, SocketAddr, SendInstructions)>;
 
     /// Returns the number of times each path was proposed for sending between
@@ -45,6 +41,186 @@ pub trait PacketScheduler: Debug + Send + Sync {
         conn.send_on_path(out, Some(from), Some(to))
     }
 }
+
+/// 3 = max paths
+pub type SchedulingDecisions = [u64; 3];
+
+/// Schedule frames on all paths upfront.
+pub trait FrameScheduler: Debug {
+    /// Derive the scheduling decision.
+    fn schedule(&mut self, conn: &mut Connection) -> Result<()>;
+}
+
+/// Available multipath packet schedulers.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum PacketSchedulerAlgo {
+    /// MinRTT Packet Scheduler
+    MinRTT = 0,
+    /// RoundRobin Packet Scheduler
+    RoundRobin = 1,
+}
+
+impl std::str::FromStr for PacketSchedulerAlgo {
+    type Err = crate::Error;
+    fn from_str(name: &str) -> std::result::Result<Self, Self::Err> {
+        use PacketSchedulerAlgo::*;
+        match name {
+            "minrtt" => Ok(MinRTT),
+            "min-rtt" => Ok(MinRTT),
+            "roundrobin" => Ok(RoundRobin),
+            "round-robin" => Ok(RoundRobin),
+            _ => Err(crate::Error::MultipathScheduler),
+        }
+    }
+}
+
+impl std::fmt::Display for PacketSchedulerAlgo {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        use PacketSchedulerAlgo::*;
+        match self {
+            MinRTT => write!(f, "MinRTT"),
+            RoundRobin => write!(f, "RoundRobin"),
+        }
+    }
+}
+
+/// Available multipath frame schedulers.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum FrameSchedulerAlgo {
+    /// MinRTT frame scheduler
+    MinRTT = 0,
+    /// RoundRobin frame scheduler
+    RoundRobin = 1,
+    /// PreferPath frame scheduler
+    PreferPath = 2,
+    /// Multipath proxy frame scheduler
+    Proxy = 3,
+    /// The Stream-Aware ECF frame scheduler
+    SAECF = 4,
+}
+
+impl std::str::FromStr for FrameSchedulerAlgo {
+    type Err = crate::Error;
+    fn from_str(name: &str) -> std::result::Result<Self, Self::Err> {
+        use FrameSchedulerAlgo::*;
+        match name {
+            "minrtt" => Ok(MinRTT),
+            "min-rtt" => Ok(MinRTT),
+            "roundrobin" => Ok(RoundRobin),
+            "round-robin" => Ok(RoundRobin),
+            "preferpath" => Ok(PreferPath),
+            "prefer-path" => Ok(PreferPath),
+            "proxy" => Ok(Proxy),
+            "saecf" => Ok(SAECF),
+            _ => Err(crate::Error::MultipathScheduler),
+        }
+    }
+}
+
+impl std::fmt::Display for FrameSchedulerAlgo {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        use FrameSchedulerAlgo::*;
+        match self {
+            MinRTT => write!(f, "MinRTT"),
+            RoundRobin => write!(f, "RoundRobin"),
+            PreferPath => write!(f, "PreferPath"),
+            Proxy => write!(f, "Proxy"),
+            SAECF => write!(f, "SAECF"),
+        }
+    }
+}
+
+/// Wraps a packet or frame scheduler.
+#[derive(Debug)]
+pub enum SchedulerImpl {
+    /// A packet scheduler.
+    Packet(Box<dyn PacketScheduler>),
+    /// A frame scheduler.
+    Frame(Box<dyn FrameScheduler>),
+}
+
+impl SchedulerImpl {
+    /// A packet multipath scheduler algorithm is in use
+    pub fn is_packet_algo(&self) -> bool {
+        matches!(self, Self::Packet(_))
+    }
+
+    /// A frame multipath scheduler algorithm is in use
+    pub fn is_frame_algo(&self) -> bool {
+        matches!(self, Self::Frame(_))
+    }
+}
+
+impl From<SchedulerAlgo> for SchedulerImpl {
+    fn from(algo: SchedulerAlgo) -> Self {
+        match algo {
+            SchedulerAlgo::PacketScheduler(algo) => algo.into(),
+            SchedulerAlgo::FrameScheduler(algo) => algo.into(),
+        }
+    }
+}
+
+impl From<PacketSchedulerAlgo> for SchedulerImpl {
+    fn from(algo: PacketSchedulerAlgo) -> Self {
+        match algo {
+            PacketSchedulerAlgo::MinRTT => {
+                SchedulerImpl::Packet(Box::new(minrtt::MinRTT::default()))
+            },
+            PacketSchedulerAlgo::RoundRobin => {
+                SchedulerImpl::Packet(Box::new(roundrobin::RoundRobin::default()))
+            },
+        }
+    }
+}
+
+impl From<FrameSchedulerAlgo> for SchedulerImpl {
+    fn from(algo: FrameSchedulerAlgo) -> Self {
+        match algo {
+            FrameSchedulerAlgo::MinRTT => {
+                SchedulerImpl::Frame(Box::new(minrtt::MinRTT::default()))
+            },
+            FrameSchedulerAlgo::RoundRobin => {
+                SchedulerImpl::Frame(Box::new(roundrobin::RoundRobin::default()))
+            },
+            FrameSchedulerAlgo::PreferPath => {
+                SchedulerImpl::Frame(Box::new(preferpath::PreferPath::default()))
+            },
+            FrameSchedulerAlgo::Proxy => {
+                SchedulerImpl::Frame(Box::new(proxy::Proxy::default()))
+            },
+            FrameSchedulerAlgo::SAECF => {
+                SchedulerImpl::Frame(Box::new(ecf::SAECF::default()))
+            },
+        }
+    }
+}
+
+/// Select usage of a packet or a frame multipath scheduler.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum SchedulerAlgo {
+    /// Use a packet multipath scheduler
+    PacketScheduler(PacketSchedulerAlgo),
+    /// Use a frame multipath scheduler
+    FrameScheduler(FrameSchedulerAlgo),
+}
+
+impl Default for SchedulerAlgo {
+    fn default() -> Self {
+        SchedulerAlgo::PacketScheduler(PacketSchedulerAlgo::MinRTT)
+    }
+}
+
+// mod bestpath;
+// mod blest;
+// mod dgram;
+mod minrtt;
+// mod redundant;
+mod ecf;
+mod preferpath;
+mod proxy;
+mod roundrobin;
+
+// --- Packet scheduler definitions ---
 
 /// Legacy. Get a path that requires probing
 fn get_probing_path(conn: &Connection) -> Option<(usize, &Path)> {
@@ -130,15 +306,7 @@ fn resolve_pid<'a>(
     Some((path.local_addr(), path.peer_addr(), SendInstructions::all()))
 }
 
-/// New scheduling interface
-pub trait FrameScheduler: Debug + Send + Sync {
-    ///
-    fn derive_scheduling_decision(
-        &mut self, _conn: &mut Connection, _now: time::Instant,
-    ) -> Result<()> {
-        Ok(())
-    }
-}
+// --- Frame scheduler definitions ---
 
 fn process_lost_frames(conn: &mut Connection, epoch: Epoch) {
     for (_, p) in conn.paths.iter_mut() {
@@ -415,7 +583,7 @@ impl ControlFrameConstructor {
 
         if pkt_type == packet::Type::Short && !is_closing {
             if !self.new_connection_id {
-                while let Some(seq_num) = conn.ids.next_advertise_new_scid_seq() {
+                if let Some(seq_num) = conn.ids.next_advertise_new_scid_seq() {
                     let frame = match conn
                         .ids
                         .get_new_connection_id_frame_for(seq_num)
@@ -522,8 +690,7 @@ impl ControlFrameConstructor {
                     return Some(frame);
                 }
                 //STOP_SENDING
-                while let Some((stream_id, error_code)) = self.stop_sending.pop()
-                {
+                if let Some((stream_id, error_code)) = self.stop_sending.pop() {
                     let frame = frame::Frame::StopSending {
                         stream_id,
                         error_code,
@@ -534,7 +701,7 @@ impl ControlFrameConstructor {
 
                 //RESET_STREAM
                 //NOTE: switch to vecdeque to use pop front in case that order matters?
-                while let Some((stream_id, (error_code, final_size))) =
+                if let Some((stream_id, (error_code, final_size))) =
                     self.reset_stream.pop()
                 {
                     let frame = frame::Frame::ResetStream {
@@ -548,9 +715,7 @@ impl ControlFrameConstructor {
 
                 //STREAM_DATA_BLOCKED
                 //NOTE: switch to vecdeque to use pop front in case that order matters?
-                while let Some((stream_id, limit)) =
-                    self.stream_data_blocked.pop()
-                {
+                if let Some((stream_id, limit)) = self.stream_data_blocked.pop() {
                     let frame =
                         frame::Frame::StreamDataBlocked { stream_id, limit };
 
@@ -676,7 +841,7 @@ impl ControlFrameConstructor {
         let path_validation_requested = path.validation_requested();
         if pkt_type == packet::Type::Short {
             if !self.path_response {
-                while let Some(challenge) = path.pop_received_challenge() {
+                if let Some(challenge) = path.pop_received_challenge() {
                     //TODO: change to peek/iter_received_challenge and pop them in push paket macro
                     let frame = frame::Frame::PathResponse { data: challenge };
                     //TODO: if push_to_packet_failed, add other response frames back to path challenge queue while updating the states!
@@ -698,209 +863,6 @@ impl ControlFrameConstructor {
         None
     }
 }
-
-/// Available multipath packet schedulers.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum PacketSchedulerAlgo {
-    /// MinRTT Packet Scheduler
-    MinRTT = 0,
-    /// RoundRobin Packet Scheduler
-    RoundRobin = 1,
-}
-
-impl std::str::FromStr for PacketSchedulerAlgo {
-    type Err = crate::Error;
-    fn from_str(name: &str) -> std::result::Result<Self, Self::Err> {
-        use PacketSchedulerAlgo::*;
-        match name {
-            "minrtt" => Ok(MinRTT),
-            "min-rtt" => Ok(MinRTT),
-            "roundrobin" => Ok(RoundRobin),
-            "round-robin" => Ok(RoundRobin),
-            _ => Err(crate::Error::MultipathScheduler),
-        }
-    }
-}
-
-impl std::fmt::Display for PacketSchedulerAlgo {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        use PacketSchedulerAlgo::*;
-        match self {
-            MinRTT => write!(f, "MinRTT"),
-            RoundRobin => write!(f, "RoundRobin"),
-        }
-    }
-}
-
-/// Available multipath frame schedulers.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum FrameSchedulerAlgo {
-    /// MinRTT frame scheduler
-    MinRTT = 0,
-    /// RoundRobin frame scheduler
-    RoundRobin = 1,
-    /// PreferPath frame scheduler
-    PreferPath = 2,
-    /// Multipath proxy frame scheduler
-    Proxy = 3,
-
-    ECF = 4,
-}
-
-impl std::str::FromStr for FrameSchedulerAlgo {
-    type Err = crate::Error;
-    fn from_str(name: &str) -> std::result::Result<Self, Self::Err> {
-        use FrameSchedulerAlgo::*;
-        match name {
-            "minrtt" => Ok(MinRTT),
-            "min-rtt" => Ok(MinRTT),
-            "roundrobin" => Ok(RoundRobin),
-            "round-robin" => Ok(RoundRobin),
-            "preferpath" => Ok(PreferPath),
-            "prefer-path" => Ok(PreferPath),
-            "proxy" => Ok(Proxy),
-            "ecf" => Ok(ECF),
-            _ => Err(crate::Error::MultipathScheduler),
-        }
-    }
-}
-
-impl std::fmt::Display for FrameSchedulerAlgo {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        use FrameSchedulerAlgo::*;
-        match self {
-            MinRTT => write!(f, "MinRTT"),
-            RoundRobin => write!(f, "RoundRobin"),
-            PreferPath => write!(f, "PreferPath"),
-            Proxy => write!(f, "Proxy"),
-            ECF => write!(f, "ECF"),
-        }
-    }
-}
-
-/// The scheduler function in use
-pub enum SchedulerFn {
-    /// A packet scheduler
-    Packet(
-        fn(
-            conn: &mut Connection,
-        ) -> Option<(SocketAddr, SocketAddr, SendInstructions)>,
-    ),
-    /// A frame scheduler
-    Frame(fn(conn: &mut Connection, now: time::Instant) -> Result<()>),
-}
-
-impl From<SchedulerAlgo> for &'static SchedulerFn {
-    fn from(algo: SchedulerAlgo) -> Self {
-        match algo {
-            SchedulerAlgo::PacketScheduler(algo) => algo.into(),
-            SchedulerAlgo::FrameScheduler(algo) => algo.into(),
-        }
-    }
-}
-
-impl From<PacketSchedulerAlgo> for &'static SchedulerFn {
-    fn from(algo: PacketSchedulerAlgo) -> Self {
-        match algo {
-            PacketSchedulerAlgo::MinRTT => &minrtt::PACKET,
-            PacketSchedulerAlgo::RoundRobin => &roundrobin::PACKET,
-        }
-    }
-}
-
-impl From<FrameSchedulerAlgo> for &'static SchedulerFn {
-    fn from(algo: FrameSchedulerAlgo) -> Self {
-        match algo {
-            FrameSchedulerAlgo::MinRTT => &minrtt::FRAME,
-            FrameSchedulerAlgo::RoundRobin => &roundrobin::FRAME,
-            FrameSchedulerAlgo::PreferPath => &preferpath::FRAME,
-            FrameSchedulerAlgo::Proxy => &proxy::FRAME,
-            FrameSchedulerAlgo::ECF => &ecf::FRAME,
-        }
-    }
-}
-
-/// Select usage of a packet or a frame multipath scheduler.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum SchedulerAlgo {
-    /// Use a packet multipath scheduler
-    PacketScheduler(PacketSchedulerAlgo),
-    /// Use a frame multipath scheduler
-    FrameScheduler(FrameSchedulerAlgo),
-}
-
-impl Default for SchedulerAlgo {
-    fn default() -> Self {
-        SchedulerAlgo::PacketScheduler(PacketSchedulerAlgo::MinRTT)
-    }
-}
-
-/// The multipath scheduler
-pub struct Scheduler {
-    algo: SchedulerAlgo,
-
-    pub(crate) sched_fn: &'static SchedulerFn,
-
-    rr_state: roundrobin::State,
-
-    pp_state: preferpath::State,
-
-    proxy_state: proxy::State,
-
-    ecf_state: ecf::State,
-}
-
-impl Scheduler {
-    /// New multipath scheduler with algorithm
-    pub fn new_with_algo(algo: SchedulerAlgo) -> Scheduler {
-        Scheduler {
-            algo,
-            sched_fn: algo.into(),
-            rr_state: roundrobin::State::default(),
-            pp_state: preferpath::State::default(),
-            proxy_state: proxy::State::default(),
-            ecf_state: ecf::State::default(),
-        }
-    }
-
-    /// A packet multipath scheduler algorithm is in use
-    pub fn is_packet_algo(&self) -> bool {
-        matches!(self.sched_fn, SchedulerFn::Packet(_))
-    }
-
-    /// A frame multipath scheduler algorithm is in use
-    pub fn is_frame_algo(&self) -> bool {
-        matches!(self.sched_fn, SchedulerFn::Frame(_))
-    }
-
-    /// Set the preferred path by pid if the PreferPath scheduler is in use.
-    pub fn set_preferred_path(&mut self, pid: usize) -> crate::Result<()> {
-        let pp_used = match self.algo {
-            SchedulerAlgo::FrameScheduler(algo) => match algo {
-                FrameSchedulerAlgo::PreferPath => true,
-                _ => false,
-            },
-            _ => false,
-        };
-        if !pp_used {
-            return Err(Error::MultipathScheduler);
-        }
-        trace!("Preferring path {pid}");
-        self.pp_state.prefer_pid = pid;
-        Ok(())
-    }
-}
-
-
-// mod bestpath;
-// mod blest;
-// mod dgram;
-mod minrtt;
-// mod redundant;
-mod preferpath;
-mod roundrobin;
-mod proxy;
-mod ecf;
 
 #[cfg(test)]
 mod tests {}

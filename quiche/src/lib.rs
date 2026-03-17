@@ -1506,9 +1506,6 @@ pub struct Connection {
 
     // The Instant at the creation of this connection. Used for OWD frames.
     created_at: std::time::Instant,
-
-    /// The selected multipath scheduler
-    pub scheduler: scheduler::Scheduler,
 }
 
 /// Creates a new server-side connection.
@@ -2007,8 +2004,6 @@ impl Connection {
             dcid_seq_to_abandon: VecDeque::new(),
 
             created_at: time::Instant::now(),
-
-            scheduler: scheduler::Scheduler::new_with_algo(config.scheduler_algo),
         };
 
         // Don't support multipath with zero-length CIDs.
@@ -9975,46 +9970,58 @@ impl Connection {
         self.created_at.elapsed().as_micros() as u64
     }
 
-    /// Call the multipath packet scheduler. Returns `None` if a frame-based scheduler is in use.
-    pub fn get_best_path(&mut self) -> Option<(SocketAddr, SocketAddr, SendInstructions)> {
-        if let scheduler::SchedulerFn::Packet(sched_fn) = &self.scheduler.sched_fn {
-            (*sched_fn)(self)
-        } else {
-            None
-        }
-    }
+    // Call the multipath packet scheduler. Returns `None` if a frame-based scheduler is in use.
+    // pub fn get_best_path(&mut self) -> Option<(SocketAddr, SocketAddr, SendInstructions)> {
+    //     todo!(); // Use scheduler pased in as argument
+        // let scheduler = self.schedulers.first()?;
+        // if let scheduler::SchedulerFn::Packet(sched_fn) = scheduler.sched_fn {
+        //     (*sched_fn)(self)
+        // } else {
+        //     None
+        // }
 
-    /// Call the multipath frame scheduler. Returns `Ok(())` if a packet-based scheduler is in use.
-    pub fn derive_scheduling_decision(&mut self) -> Result<()> {
-        if let scheduler::SchedulerFn::Frame(sched_fn) = &self.scheduler.sched_fn {
-            let res = (*sched_fn)(self, time::Instant::now())?;
+    // Call the multipath frame scheduler. Returns `Ok(())` if a packet-based scheduler is in use.
+    // pub fn derive_scheduling_decision(&mut self) -> Result<()> {
+    //     for i in 00..self.schedulers.len() {
+    //         if let scheduler::SchedulerFn::Frame(sched_fn) = &self.schedulers[i].sched_fn {
+    //             let _res = (*sched_fn)(self, time::Instant::now())?;
 
-            if log_enabled!(log::Level::Trace) {
-                let mut log = String::with_capacity(100);
-                log.push_str(&format!("Scheduled: "));
-                for (pid, p) in self.paths.iter() {
-                    log.push_str(&format!("P{pid}{{ cwnd={}/{}, pto={}, rtt={}/{} ms, control: ",
-                        p.recovery.cwnd_available(), p.recovery.cwnd(), p.recovery.pto_count,
-                        p.recovery.rtt().as_millis(), p.recovery.rttvar().as_millis()));
-                    match &p.frame_sched_buf {
-                        Some(v) => log.push_str(&format!("{v:?}")),
-                        None => log.push_str("None"),
-                    };
-                    log.push_str(&format!("; data: "));
-                    match &p.stream_sched_buf {
-                        Some(v) => log.push_str(&format!("{v:?}")),
-                        None => log.push_str("None"),
-                    };
-                    log.push_str("} ");
-                }
-                trace!("{log}");
-            }
+    //             if log_enabled!(log::Level::Trace) {
+    //                 let mut log = String::with_capacity(100);
+    //                 log.push_str(&format!("[Scheduler {i}] "));
+    //                 for (pid, p) in self.paths.iter() {
+    //                     log.push_str(&format!("P{pid}{{ cwnd={}/{}, pto={}, rtt={}/{} ms, control: ",
+    //                         p.recovery.cwnd_available(), p.recovery.cwnd(), p.recovery.pto_count,
+    //                         p.recovery.rtt().as_millis(), p.recovery.rttvar().as_millis()));
+    //                     match &p.frame_sched_buf {
+    //                         Some(v) => log.push_str(&format!("{v:?}")),
+    //                         None => log.push_str("None"),
+    //                     };
+    //                     log.push_str(&format!("; data: "));
+    //                     match &p.stream_sched_buf {
+    //                         Some(v) => log.push_str(&format!("{v:?}")),
+    //                         None => log.push_str("None"),
+    //                     };
+    //                     log.push_str("} ");
+    //                 }
+    //                 trace!("{log}");
+    //             }
+    //         } else {
+    //             return Ok(());
+    //         }
+    //     }
+    //     Ok(())
+    // }
 
-            Ok(res)
-        } else {
-            Ok(())
-        }
-    }
+
+    // todo: take frame scheduler only
+    // pub fn run_frame_schedulers(&mut self, schedulers: Vec<Box<dyn scheduler::FrameScheduler>>) -> Result<()> {
+    //     for mut scheduler in schedulers {
+    //         let _res = scheduler.schedule(self)?;
+    //     }
+
+    //     Ok(())
+    // }
 }
 
 /// Maps an `Error` to `Error::Done`, or itself.
