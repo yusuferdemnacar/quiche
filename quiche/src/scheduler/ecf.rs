@@ -160,11 +160,7 @@ impl super::FrameScheduler for SAECF {
             .filter(|(_, (stream_size, _))| *stream_size > 0)
             .map(|(&k, &v)| (k, v)) // Destructure the references to copy the inner values
             .collect();
-        let mut stream_ids: Vec<_> = streams
-            .iter()
-            // .filter(|(_, (stream_size, _))| *stream_size > 0)
-            .map(|(id, _)| *id)
-            .collect();
+        let mut stream_ids: Vec<u64> = streams.keys().copied().collect();
         stream_ids.sort();
 
         let mut it = -1;
@@ -250,7 +246,7 @@ impl super::FrameScheduler for SAECF {
 
 impl SAECF {
     fn ecf(
-        &mut self, streams: &HashMap<u64, (u64, u64)>, stream_ids: &Vec<u64>,
+        &mut self, streams: &HashMap<u64, (u64, u64)>, stream_ids: &[u64],
         prev_stream_id: u64, pf: &PathInfo, ps: &Option<PathInfo>,
     ) -> Option<(PathType, u64)> {
         // Round-robin: find next stream to send
@@ -295,12 +291,12 @@ impl SAECF {
                 0
             };
             trace!("ECF_fn: stream_id={stream_id} left={left} k={k} n={n} beta={beta} {} < {} -> {} >= {}",
-                n as u64 * pf.rtt < (1 + beta),
+                n * pf.rtt < (1 + beta),
                 (1 + beta) * (ps.rtt + delta),
                 (k / ps.cwnd) * ps.rtt,
                 2 * pf.rtt + delta
             );
-            if n as u64 * pf.rtt < (1 + beta) * (ps.rtt + delta) {
+            if n * pf.rtt < (1 + beta) * (ps.rtt + delta) {
                 if (k / ps.cwnd) * ps.rtt >= 2 * pf.rtt + delta {
                     self.waiting.insert(stream_id);
                     continue;

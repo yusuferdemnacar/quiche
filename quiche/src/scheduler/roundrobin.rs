@@ -13,8 +13,8 @@ pub struct RoundRobin {
 }
 
 impl super::PacketScheduler for RoundRobin {
-    fn get_best_path<'a>(
-        &mut self, conn: &'a mut Connection,
+    fn get_best_path(
+        &mut self, conn: &mut Connection,
     ) -> Option<(SocketAddr, SocketAddr, SendInstructions)> {
         if let Some((pid, p)) = super::get_probing_path(conn) {
             log::debug!("RR probe path {}", pid);
@@ -47,7 +47,7 @@ impl super::PacketScheduler for RoundRobin {
 }
 
 impl RoundRobin {
-    fn packet_get_best_data_path<'a>(
+    fn packet_get_best_data_path(
         &mut self, conn: &mut Connection, consider_unavailable: bool,
         consider_full_cwnd: bool,
     ) -> Option<usize> {
@@ -89,12 +89,10 @@ impl RoundRobin {
             path.local_addr(),
             path.peer_addr()
         );
-        return Some(*path_id);
+        Some(*path_id)
     }
 
-    fn packet_get_best_ack_path<'a>(
-        &self, conn: &'a Connection,
-    ) -> Option<usize> {
+    fn packet_get_best_ack_path(&self, conn: &Connection) -> Option<usize> {
         // When using multiple packet number spaces, let's force ACK_MP sending
         // on their corresponding paths.
         if conn.is_multipath_enabled() {
@@ -128,7 +126,7 @@ impl RoundRobin {
         None
     }
 
-    fn packet_get_sp_fallback<'a>(&self, conn: &'a Connection) -> Option<usize> {
+    fn packet_get_sp_fallback(&self, conn: &Connection) -> Option<usize> {
         // Get a path for single-path connections
         if let Some((pid, _p)) = conn.paths.get_active_with_pid() {
             trace!("RR: SP fallback: path {}", pid);

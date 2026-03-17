@@ -48,7 +48,7 @@ impl super::FrameScheduler for Proxy {
 
             let pkt_type = match conn.write_pkt_type(*pid) {
                 Ok(v) => v,
-                Err(e) if e == Error::Done => {
+                Err(Error::Done) => {
                     debug!("[pid={pid}] no need to write a packet, proceed with Short");
                     Type::Short
                 },
@@ -77,7 +77,7 @@ impl super::FrameScheduler for Proxy {
         for pid in &all_pids {
             let pkt_type = match conn.write_pkt_type(*pid) {
                 Ok(v) => v,
-                Err(e) if e == Error::Done => Type::Short,
+                Err(Error::Done) => Type::Short,
                 Err(_) => continue,
             };
 

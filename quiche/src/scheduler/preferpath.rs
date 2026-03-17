@@ -67,7 +67,7 @@ impl super::FrameScheduler for PreferPath {
 
             let pkt_type = match conn.write_pkt_type(*pid) {
                 Ok(v) => v,
-                Err(e) if e == Error::Done => {
+                Err(Error::Done) => {
                     debug!("[pid={pid}] no need to write a packet, proceed with Short");
                     Type::Short
                 },
@@ -109,7 +109,7 @@ impl super::FrameScheduler for PreferPath {
         for pid in &all_pids {
             let pkt_type = match conn.write_pkt_type(*pid) {
                 Ok(v) => v,
-                Err(e) if e == Error::Done => Type::Short,
+                Err(Error::Done) => Type::Short,
                 Err(_) => continue,
             };
 
@@ -261,10 +261,8 @@ impl super::FrameScheduler for PreferPath {
             //TODO: think //about when to //send datagrams
             // if do_dgram && path_active && !is_closing {
 
-            let mut stream_sched_buf = path
-                .stream_sched_buf
-                .take()
-                .unwrap_or_else(|| VecDeque::new());
+            let mut stream_sched_buf =
+                path.stream_sched_buf.take().unwrap_or_default();
             for _ in 0..conn.dgram_send_queue.len() {
                 let frame = StreamData::Dgram { id: None };
                 stream_sched_buf.push_back(frame);

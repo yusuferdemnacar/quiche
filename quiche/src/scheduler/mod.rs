@@ -231,9 +231,8 @@ fn get_probing_path(conn: &Connection) -> Option<(usize, &Path)> {
             // .filter(|(_, p)| from.is_none() || Some(p.local_addr()) == from)
             // .filter(|(_, p)| to.is_none() || Some(p.peer_addr()) == to)
             .filter(|(_, p)| p.active_dcid_seq.is_some())
-            .filter(|(_, p)| p.probing_required())
-            // .map(|(pid, p)| (pid, p.local_addr(), p.peer_addr()));
-            .next()
+            .find(|(_, p)| p.probing_required())
+        // .map(|(pid, p)| (pid, p.local_addr(), p.peer_addr()));
     } else {
         None
     }
@@ -248,7 +247,7 @@ fn get_path_with_queued_acks(conn: &Connection) -> Option<(usize, &Path)> {
         conn.paths
             .iter()
             .filter(|(_, p)| p.active_scid_seq.is_some())
-            .filter(|(_, p)| {
+            .find(|(_, p)| {
                 conn.pkt_num_spaces
                     .spaces
                     .get(Epoch::Application, p.active_scid_seq.unwrap())
@@ -257,7 +256,6 @@ fn get_path_with_queued_acks(conn: &Connection) -> Option<(usize, &Path)> {
                     })
                     .unwrap_or(false)
             })
-            .next()
     } else {
         None
     }
@@ -277,8 +275,8 @@ pub fn probe_idle_paths(
                 .map(|s| timeout.saturating_sub(s.elapsed()) == Duration::ZERO)
                 .unwrap_or(false)
         })
-        .nth(0)
-        .map(|(pid, _)| pid);
+        .map(|(pid, _)| pid)
+        .next();
 
     if let Some(pid) = idle_pid {
         let p = conn.paths.get_mut(pid).unwrap();
@@ -298,8 +296,8 @@ pub fn probe_idle_paths(
     None
 }
 
-fn resolve_pid<'a>(
-    conn: &'a Connection, path_id: Option<usize>,
+fn resolve_pid(
+    conn: &Connection, path_id: Option<usize>,
 ) -> Option<(SocketAddr, SocketAddr, SendInstructions)> {
     let path_id = path_id?;
     let path = conn.paths.get(path_id).ok()?;
@@ -504,10 +502,7 @@ impl ControlFrameConstructor {
         let path_active = path.active();
         let path_active_scid_seq = path.active_scid_seq;
         let path_rtt = path.recovery.rtt();
-        let dcid_seq = match path.active_dcid_seq {
-            Some(v) => v,
-            None => return None,
-        };
+        let dcid_seq = path.active_dcid_seq?;
         let space_id = if multiple_packet_number_spaces {
             dcid_seq
         } else {
@@ -545,15 +540,11 @@ impl ControlFrameConstructor {
 
         if !self.ackmp && multiple_packet_number_spaces && path_active {
             if let Some(active_scid_seq) = path_active_scid_seq {
-                let pns = match conn
+                let pns = conn
                     .pkt_num_spaces
                     .spaces
                     .get(epoch, active_scid_seq)
-                    .ok()
-                {
-                    Some(v) => v,
-                    None => return None,
-                };
+                    .ok()?;
                 if pns.recv_pkt_need_ack.len() > 0
                     && (pns.ack_elicited/* || ack_eleicit_required */)
                 {
@@ -584,14 +575,8 @@ impl ControlFrameConstructor {
         if pkt_type == packet::Type::Short && !is_closing {
             if !self.new_connection_id {
                 if let Some(seq_num) = conn.ids.next_advertise_new_scid_seq() {
-                    let frame = match conn
-                        .ids
-                        .get_new_connection_id_frame_for(seq_num)
-                        .ok()
-                    {
-                        Some(v) => v,
-                        None => return None,
-                    };
+                    let frame =
+                        conn.ids.get_new_connection_id_frame_for(seq_num).ok()?;
 
                     self.new_connection_id = true;
                     return Some(frame);
@@ -642,11 +627,7 @@ impl ControlFrameConstructor {
 
                 //MAX_STREAM_DATA
                 for sid in conn.streams.almost_full() {
-                    if self
-                        .max_stream_data
-                        .get(&sid)
-                        .map(|v| *v)
-                        .unwrap_or_default()
+                    if self.max_stream_data.get(&sid).copied().unwrap_or_default()
                     {
                         continue;
                     }
