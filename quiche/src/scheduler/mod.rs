@@ -88,15 +88,17 @@ impl std::fmt::Display for PacketSchedulerAlgo {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum FrameSchedulerAlgo {
     /// MinRTT frame scheduler
-    MinRTT = 0,
+    MinRTT,
     /// RoundRobin frame scheduler
-    RoundRobin = 1,
+    RoundRobin,
     /// PreferPath frame scheduler
-    PreferPath = 2,
+    PreferPath,
     /// Multipath proxy frame scheduler
-    Proxy = 3,
+    Proxy,
     /// The Stream-Aware ECF frame scheduler
-    SAECF = 4,
+    SAECF,
+    /// Improves the performance of a selected stream.
+    PrioStream,
 }
 
 impl std::str::FromStr for FrameSchedulerAlgo {
@@ -112,6 +114,7 @@ impl std::str::FromStr for FrameSchedulerAlgo {
             "prefer-path" => Ok(PreferPath),
             "proxy" => Ok(Proxy),
             "saecf" => Ok(SAECF),
+            "priostream" => Ok(PrioStream),
             _ => Err(crate::Error::MultipathScheduler),
         }
     }
@@ -126,6 +129,7 @@ impl std::fmt::Display for FrameSchedulerAlgo {
             PreferPath => write!(f, "PreferPath"),
             Proxy => write!(f, "Proxy"),
             SAECF => write!(f, "SAECF"),
+            PrioStream => write!(f, "PrioStream"),
         }
     }
 }
@@ -191,6 +195,9 @@ impl From<FrameSchedulerAlgo> for SchedulerImpl {
             FrameSchedulerAlgo::SAECF => {
                 SchedulerImpl::Frame(Box::new(ecf::SAECF::default()))
             },
+            FrameSchedulerAlgo::PrioStream => {
+                SchedulerImpl::Frame(Box::new(priostream::PrioStream::default()))
+            }
         }
     }
 }
@@ -219,6 +226,8 @@ mod ecf;
 mod preferpath;
 mod proxy;
 mod roundrobin;
+mod priostream;
+mod fixedpath;
 
 // --- Packet scheduler definitions ---
 
