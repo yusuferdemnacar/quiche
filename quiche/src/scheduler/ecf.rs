@@ -1,74 +1,14 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashSet},
     fmt::Debug,
 };
 
 use crate::{
-    packet,
-    path::{Path, StreamData},
-    Connection, Error, Type,
+    scheduler::{
+        DataToken, MPConnState, MPPath, MPStream, SimulatedPacketScheduler,
+    },
+    Error,
 };
-
-// pub static FRAME: super::SchedulerFn = super::SchedulerFn::Frame(frame_scheduler);
-
-#[derive(Debug)]
-struct PathInfo {
-    pid: usize,
-    cwnd: u64,
-    cwnd_av: u64,
-    rtt: u64,    // micros
-    rttvar: u64, // micros
-}
-
-impl PathInfo {
-    fn new(pid: usize, p: &Path) -> Self {
-        Self {
-            pid,
-            cwnd: p.recovery.cwnd() as u64,
-            cwnd_av: p.recovery.cwnd_available() as u64,
-            rtt: p.recovery.rtt().as_micros() as u64,
-            rttvar: p.recovery.rttvar().as_micros() as u64,
-        }
-    }
-}
-
-impl std::fmt::Display for PathInfo {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "P[{}]{{ cwnd {}/{} rtt {} }}",
-            self.pid, self.cwnd_av, self.cwnd, self.rtt
-        )
-    }
-}
-
-#[derive(Debug)]
-enum PathType {
-    FAST, // pf
-    SLOW, // ps
-}
-
-fn path_ready(conn: &Connection, pid: usize) -> bool {
-    let pkt_type = match conn.write_pkt_type(pid) {
-        Ok(v) => v,
-        Err(Error::Done) => {
-            // debug!("[pid={pid}] no need to write a packet, proceed with Short");
-            Type::Short
-        },
-        Err(e) => {
-            error!("[pid={pid}] no need to write a packet: {e}");
-            return false;
-        },
-    };
-
-    // debug!("[pid={pid}] called for pkt_type {pkt_type:?} and epoch {epoch:?}, continue");
-    let epoch = pkt_type.to_epoch().expect("to_epoch");
-    epoch == packet::Epoch::Application
-}
-
-fn path_has_pto(conn: &Connection, pid: usize) -> bool {
-    conn.paths.get(pid).unwrap().recovery.pto_count > 0
-}
 
 const L: u64 = 1400;
 
@@ -82,90 +22,25 @@ pub struct SAECF {
 }
 
 impl super::FrameScheduler for SAECF {
-    fn schedule(&mut self, conn: &mut Connection) -> crate::Result<()> {
-        let mut cf_generator = super::ControlFrameConstructor::new(conn);
-
-        super::process_lost_frames(conn, packet::Epoch::Application);
-
-        // First schedule path-specific control frames
-        let all_pids: Vec<_> = conn.paths.iter().map(|(pid, _)| pid).collect();
-        for pid in all_pids {
-            cf_generator.switch_path(); // Reset all path-related fields
-
-            // Reset previous (not-executed) scheduling decisions
-            let path = conn.paths.get_mut(pid).unwrap();
-            path.frame_sched_buf = None;
-            path.stream_sched_buf = None;
-
-            while let Some(frame) = cf_generator.get_path_specific(
-                conn,
-                pid,
-                packet::Type::Short,
-                packet::Epoch::Application,
-            ) {
-                let queue = conn
-                    .paths
-                    .get_mut(pid)
-                    .unwrap()
-                    .frame_sched_buf
-                    .get_or_insert(VecDeque::new());
-                queue.push_back(frame);
-            }
-        }
-
+    fn schedule(&mut self, state: &mut MPConnState) -> crate::Result<()> {
         // The fastest path by RTT
-        let pf = conn
-            .paths
-            .iter()
-            .filter(|(pid, _)| path_ready(conn, *pid))
-            .filter(|(pid, _)| !path_has_pto(conn, *pid))
-            .min_by(|a, b| a.1.recovery.rtt().cmp(&b.1.recovery.rtt()))
-            .map(|(pid, p)| PathInfo::new(pid, p));
-        if pf.is_none() {
-            // No usable path yet
-            return Ok(());
-        }
-        let mut pf = pf.unwrap();
-
-        // The fastest path that also has cwnd available
-        let mut ps = conn
-            .paths
-            .iter()
-            .filter(|(pid, _)| path_ready(conn, *pid))
-            .filter(|(pid, _)| !path_has_pto(conn, *pid))
-            .filter(|(_, p)| p.recovery.cwnd_available() > 0)
-            .filter(|(pid, _)| pf.pid != *pid)
-            .min_by(|a, b| a.1.recovery.rtt().cmp(&b.1.recovery.rtt()))
-            .map(|(pid, p)| PathInfo::new(pid, p));
+        let pf_pid = self.pf_pid(state)?;
+        let mut ps_pid = self.ps_pid(state, pf_pid);
 
         // Schedule control frames on the fastest path
-        while let Some(frame) = cf_generator.get(
-            conn,
-            pf.pid,
-            packet::Type::Short,
-            packet::Epoch::Application,
-        ) {
-            let queue = conn
-                .paths
-                .get_mut(pf.pid)
-                .unwrap()
-                .frame_sched_buf
-                .get_or_insert(VecDeque::new());
-            queue.push_back(frame);
-        }
+        state
+            .paths
+            .get_mut(&pf_pid)
+            .unwrap()
+            .control_queue
+            .append(&mut state.common_control_frames);
 
         // All streams with data to send
-        let mut streams: HashMap<_, _> = conn.streams.get_stream_sizes()
-            .iter()
-            .filter(|(_, (stream_size, _))| *stream_size > 0)
-            .map(|(&k, &v)| (k, v)) // Destructure the references to copy the inner values
-            .collect();
-        let mut stream_ids: Vec<u64> = streams.keys().copied().collect();
-        stream_ids.sort();
+        let mut streams = self.streams(state);
 
-        let mut it = -1;
+        // let mut it = -1;
         while !streams.is_empty() {
-            it += 1;
+            // it += 1;
             // trace!(
             //     "ecf <- streams={:?}, ids={:?}, prev_id={}, pf={:?}, ps={:?}",
             //     streams,
@@ -174,66 +49,61 @@ impl super::FrameScheduler for SAECF {
             //     pf,
             //     ps
             // );
-            let result =
-                self.ecf(&streams, &stream_ids, self.prev_stream_id, &pf, &ps);
-            if log_enabled!(log::Level::Trace) {
-                let ps_str = match ps {
-                    Some(ref v) => format!("Some({v})"),
-                    None => "None".to_string(),
-                };
-                trace!("ECF {it}: streams={:?}, ids={:?}), prev_id={}, pf={pf}, ps={ps_str} -> {result:?}", streams, stream_ids, self.prev_stream_id);
-            }
+            let pf = state.paths.get(&pf_pid).unwrap();
+            let ps = ps_pid.map(|pid| state.paths.get(&pid).unwrap());
+            let result = self.ecf(&streams, self.prev_stream_id, &pf, &ps);
+            // if log_enabled!(log::Level::Trace) {
+            //     let ps_str = match ps {
+            //         Some(ref v) => format!("Some({v})"),
+            //         None => "None".to_string(),
+            //     };
+            //     trace!("ECF {it}: streams={:?}, prev_id={}, pf={pf}, ps={ps_str} -> {result:?}", streams, self.prev_stream_id);
+            // }
             match result {
-                Some((path_type, stream_id)) => {
+                Some((pid, stream_id)) => {
                     self.prev_stream_id = stream_id;
 
                     let packet_size = OVERHEAD + L;
-                    let (stream_size, _) = streams.get_mut(&stream_id).unwrap();
-                    *stream_size = stream_size.saturating_sub(packet_size);
-                    if *stream_size == 0 {
+                    let stream = streams.get_mut(&stream_id).unwrap();
+                    stream.buffered = stream.buffered.saturating_sub(packet_size);
+                    if stream.buffered == 0 {
                         streams.remove(&stream_id);
-                        // Inefficient
-                        let idx = stream_ids
-                            .iter()
-                            .position(|id| *id == stream_id)
-                            .unwrap();
-                        stream_ids.remove(idx);
                     }
 
-                    let path = match path_type {
-                        PathType::FAST => &mut pf,
-                        PathType::SLOW => ps.as_mut().unwrap(),
-                    };
-                    path.cwnd_av = path.cwnd_av.saturating_sub(packet_size);
+                    let path = state.paths.get_mut(&pid).unwrap();
+                    path.cwnd_av =
+                        path.cwnd_av.saturating_sub(packet_size as usize);
 
                     let token_sid = stream_id;
                     let token_len = L as usize;
-                    let queue = conn
-                        .paths
-                        .get_mut(path.pid)
-                        .unwrap()
-                        .stream_sched_buf
-                        .get_or_insert(VecDeque::new());
 
-                    // TODO fix: coalescing causes perf to drop dramatically; the token is probably not pushed back if the length is not fully used.
                     // Try to merge into previous token; no difference in functionality
-                    if let Some(prev_token) = queue.back_mut() {
-                        if let StreamData::Stream { sid, len } = prev_token {
-                            if token_sid == *sid {
+                    if let Some(prev_token) = path.data_queue.back_mut() {
+                        if let DataToken::Stream {
+                            sid: Some(sid),
+                            len: Some(len),
+                            off: None,
+                        } = prev_token
+                        {
+                            if *sid == token_sid {
                                 *len += token_len;
                             }
                         }
                     } else {
-                        let token = StreamData::Stream {
-                            sid: token_sid,
-                            len: token_len,
+                        let token = DataToken::Stream {
+                            sid: Some(token_sid),
+                            len: Some(token_len),
+                            off: None,
                         };
-                        queue.push_back(token);
+                        path.data_queue.push_back(token);
                     }
 
-                    if matches!(path_type, PathType::SLOW) && path.cwnd_av == 0 {
-                        // TODO: should recalculate the slowest path; this only works for the case of two paths.
-                        ps = None;
+                    // Slow path can't send additional packets -> recompute ti
+                    if path.cwnd_av == 0
+                        && ps_pid.is_some()
+                        && ps_pid.unwrap() == path.id
+                    {
+                        ps_pid = self.ps_pid(state, pf_pid);
                     }
                 },
                 None => break,
@@ -245,70 +115,167 @@ impl super::FrameScheduler for SAECF {
 }
 
 impl SAECF {
-    fn ecf(
-        &mut self, streams: &HashMap<u64, (u64, u64)>, stream_ids: &[u64],
-        prev_stream_id: u64, pf: &PathInfo, ps: &Option<PathInfo>,
-    ) -> Option<(PathType, u64)> {
-        // Round-robin: find next stream to send
-        let stream_idx = stream_ids
+    fn pf_pid(&self, state: &MPConnState) -> crate::Result<usize> {
+        state
+            .paths
             .iter()
-            .position(|stream_id| *stream_id > prev_stream_id)
-            .unwrap_or(0);
+            .min_by(|a, b| a.1.rtt.cmp(&b.1.rtt))
+            .map(|(pid, _)| *pid)
+            .ok_or(Error::Done)
+    }
+
+    fn ps_pid(&self, state: &MPConnState, pf_pid: usize) -> Option<usize> {
+        state
+            .paths
+            .iter()
+            .filter(|(_, p)| p.cwnd_av > 0)
+            .filter(|(pid, _)| pf_pid != **pid)
+            .min_by(|a, b| a.1.rtt.cmp(&b.1.rtt))
+            .map(|(pid, _)| *pid)
+    }
+
+    fn streams(&self, state: &MPConnState) -> BTreeMap<u64, MPStream> {
+        state.streams
+            .iter()
+            .filter(|(_, s)| s.buffered > 0)
+            .map(|(&k, &v)| (k, v)) // Destructure the references to copy the inner values
+            .collect()
+    }
+
+    fn ecf(
+        &mut self, streams: &BTreeMap<u64, MPStream>, prev_stream_id: u64,
+        pf: &MPPath, ps: &Option<&MPPath>,
+    ) -> Option<(usize, u64)> {
+        if streams.is_empty() {
+            trace!("ECF: no stream available");
+            return None;
+        }
+
+        // Round-robin: find next stream to send
+        let mut stream = match streams.range((prev_stream_id + 1)..).next() {
+            Some(v) => v.1,
+            None => streams.first_key_value()?.1,
+        };
 
         if pf.cwnd_av > 0 {
-            let stream_id = stream_ids[stream_idx];
-            return Some((PathType::FAST, stream_id));
+            return Some((pf.id, stream.id));
         }
 
         if ps.is_none() {
+            trace!("ECF: no path available");
             return None;
         }
         let ps = ps.as_ref().unwrap();
 
         // Maximum of the rttvars
-        let delta = std::cmp::max(pf.rttvar, ps.rttvar);
+        let delta = std::cmp::max(pf.rttvar, ps.rttvar).as_micros() as u64;
 
-        for i in 0..stream_ids.len() {
-            let next_stream_idx = (stream_idx + i) % stream_ids.len();
-            let stream_id = stream_ids[next_stream_idx];
-            let (stream_size, _) = streams.get(&stream_id).unwrap();
+        for _ in 0..streams.len() {
+            stream = match streams.range((stream.id + 1)..).next() {
+                Some(v) => v.1,
+                None => streams.first_key_value()?.1,
+            };
 
             // Calculate k = BytesUntilCompletion(stream)
-            let left = stream_size / L;
+            let left = stream.buffered / L;
             let k = if left == 0 {
                 // stream_size is smaller than L, i.e., fits into a single packet
-                *stream_size
+                stream.buffered
             } else {
-                let weight = 1.0 / stream_ids.len() as f64; // Weight of all streams is equal
+                let weight = 1.0 / streams.len() as f64; // Weight of all streams is equal
                 let g = (1.0 - weight) / weight;
                 (L as f64 * (g * (left - 1) as f64 + left as f64)) as u64
             };
 
-            let n = 1 + (k / pf.cwnd);
-            let beta = if self.waiting.contains(&stream_id) {
+            let n = 1 + (k / pf.cwnd as u64);
+            let beta = if self.waiting.contains(&stream.id) {
                 4
             } else {
                 0
             };
-            trace!("ECF_fn: stream_id={stream_id} left={left} k={k} n={n} beta={beta} {} < {} -> {} >= {}",
-                n * pf.rtt < (1 + beta),
-                (1 + beta) * (ps.rtt + delta),
-                (k / ps.cwnd) * ps.rtt,
-                2 * pf.rtt + delta
-            );
-            if n * pf.rtt < (1 + beta) * (ps.rtt + delta) {
-                if (k / ps.cwnd) * ps.rtt >= 2 * pf.rtt + delta {
-                    self.waiting.insert(stream_id);
+            let pf_rtt = pf.rtt.as_micros() as u64;
+            let ps_rtt = ps.rtt.as_micros() as u64;
+            // trace!("ECF_fn: stream_id={} left={left} k={k} n={n} beta={beta} {} < {} -> {} >= {}",
+            //     stream.id,
+            //     n * pf_rtt < (1 + beta),
+            //     (1 + beta) * (ps_rtt + delta),
+            //     (k / ps.cwnd as u64) * ps_rtt,
+            //     2 * pf_rtt + delta
+            // );
+            if n * pf_rtt < (1 + beta) * (ps_rtt + delta) {
+                if ((k as f64 / ps.cwnd as f64) * ps_rtt as f64) as u64
+                    >= 2 * pf_rtt + delta
+                {
+                    trace!(
+                        "ECF: S{} waits for pf: {n}*pf_rtt < {}*ps_rtt",
+                        stream.id,
+                        1 + beta
+                    );
+                    self.waiting.insert(stream.id);
                     continue;
                 } else {
-                    return Some((PathType::SLOW, stream_id));
+                    trace!("ECF: S{} uses ps [A]", stream.id);
+                    return Some((ps.id, stream.id));
                 }
             } else {
-                self.waiting.remove(&stream_id);
-                return Some((PathType::SLOW, stream_id));
+                trace!(
+                    "ECF: S{} uses ps [B]: {n}*pf_rtt < {} * (ps_rtt+delta)",
+                    stream.id,
+                    1 + beta
+                );
+                self.waiting.remove(&stream.id);
+                return Some((ps.id, stream.id));
             }
         }
 
         None
+    }
+}
+
+impl SimulatedPacketScheduler for SAECF {
+    fn next_path(
+        &mut self, state: &mut MPConnState,
+    ) -> crate::Result<(usize, DataToken)> {
+        // The fastest path by RTT
+        let pf_pid = self.pf_pid(state)?;
+        let ps_pid = self.ps_pid(state, pf_pid);
+
+        // Schedule control frames on the fastest path
+        state
+            .paths
+            .get_mut(&pf_pid)
+            .unwrap()
+            .control_queue
+            .append(&mut state.common_control_frames);
+
+        // All streams with data to send
+        let streams = self.streams(state);
+
+        let pf = state.paths.get(&pf_pid).unwrap();
+        let ps = ps_pid.map(|pid| state.paths.get(&pid).unwrap());
+        let result = self.ecf(&streams, self.prev_stream_id, &pf, &ps);
+        // if log_enabled!(log::Level::Trace) {
+        //     let ps_str = match ps {
+        //         Some(ref v) => format!("Some({v})"),
+        //         None => "None".to_string(),
+        //     };
+        //     let streams_str: Vec<_> = streams.iter().map(|(_, s)| s.to_string()).collect();
+        //     trace!("ECF: streams={streams_str:?}, prev_id={}, pf={pf}, ps={ps_str} -> {result:?}", self.prev_stream_id);
+        // }
+
+        match result {
+            Some((pid, stream_id)) => {
+                self.prev_stream_id = stream_id;
+
+                let token = DataToken::Stream {
+                    sid: Some(stream_id),
+                    len: None,
+                    off: None,
+                };
+
+                Ok((pid, token))
+            },
+            None => Err(Error::Done),
+        }
     }
 }

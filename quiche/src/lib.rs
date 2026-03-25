@@ -384,7 +384,7 @@ extern crate log;
 
 use flowcontrol::AutotuneStrategy;
 use flowcontrol::FlowControlConfig;
-use path::StreamData;
+use scheduler::DataToken;
 #[cfg(feature = "qlog")]
 use qlog::events::connectivity::TransportOwner;
 #[cfg(feature = "qlog")]
@@ -5565,7 +5565,7 @@ impl Connection {
             // let send_data = correct_packet_type && !is_closing && path.active();
             let send_data = !is_closing && path.active();
 
-            'outer: while let Some(token) = stream_queue.pop_front() {
+            while let Some(token) = stream_queue.pop_front() {
                 trace!("[pid={send_pid}] token={token:?}, {} tokens queued, packet left={left}B", stream_queue.len());
                 if left == 0 {
                     // Couldn't process this token -> push it back for the next packet.
@@ -5574,54 +5574,7 @@ impl Connection {
                 }
 
                 match token {
-                    StreamData::Crypto{ len } => {
-                        //let crypto_space = self.pkt_num_spaces.crypto.get_mut(epoch);
-                        let crypto_off =
-                            crypto_space.crypto_stream.send.off_front();
-
-                        let hdr_off = b.off();
-                        let hdr_len = 1 + octets::varint_len(crypto_off) + 2;
-
-                        if let Some(max_len) = left.checked_sub(hdr_len) {
-                            let max_len = std::cmp::min(max_len, len);
-
-                            let (mut crypto_hdr, mut crypto_payload) =
-                                b.split_at(hdr_off + hdr_len)?;
-
-                            let (len, _) = crypto_space
-                                .crypto_stream
-                                .send
-                                .emit(&mut crypto_payload.as_mut()[..max_len])?;
-
-                            crypto_hdr.skip(hdr_off)?;
-
-                            frame::encode_crypto_header(
-                                crypto_off,
-                                len as u64,
-                                &mut crypto_hdr,
-                            )?;
-
-                            b.skip(hdr_len + len)?;
-
-                            let frame = frame::Frame::CryptoHeader {
-                                offset: crypto_off,
-                                length: len,
-                            };
-
-                            if push_frame_to_pkt!(b, frames, frame, left) {
-                                ack_eliciting = true;
-                                in_flight = true;
-                                has_data = true;
-                            } else {
-                                let frame = StreamData::Crypto { len };
-                                trace!("Failed to push {frame:?}");
-                                stream_queue.push_front(frame);
-                                break 'outer;
-                            }
-                        }
-                    },
-
-                    StreamData::Dgram { id } if send_data => {
+                    DataToken::Dgram { id } if send_data => {
                         if let Some(max_dgram_payload) = max_dgram_len {
                             let len = if let Some(id) = id {
                                 self.dgram_send_queue.peek_id_len(id)
@@ -5657,7 +5610,7 @@ impl Connection {
                                         ack_eliciting = true;
                                         in_flight = true;
                                     } else {
-                                        let frame = StreamData::Dgram { id };
+                                        let frame = DataToken::Dgram { id };
                                         warn!("Failed to push, pushing back {frame:?}");
                                         stream_queue.push_front(frame);
                                     }
@@ -5666,7 +5619,7 @@ impl Connection {
                                     debug!("Invalid dgram queued with len>max: {len} > {max_dgram_payload}");
                                     self.dgram_send_queue.pop();
                                 } else {
-                                    let frame = StreamData::Dgram { id };
+                                    let frame = DataToken::Dgram { id };
                                     trace!("Dgram does not fit, push back: {frame:?}");
                                     stream_queue.push_front(frame);
                                     break;
@@ -5678,13 +5631,23 @@ impl Connection {
                     },
 
                     //TODO: add !dgram_emitted?
-                    StreamData::Stream { sid, len: len_to_write } if send_data && (consider_standby_paths || !path.is_standby()) => {
-                        if len_to_write == 0 {
+                    DataToken::Stream { sid, len: len_to_write, off } if send_data && (consider_standby_paths || !path.is_standby()) => {
+                        if matches!(len_to_write, Some(0)) {
                             // Drop the token
                             continue;
                         }
 
-                        let stream = match self.streams.get_mut(sid as u64) {
+                        // Use peek_flushable if `sid` is None
+                        let stream_id = match sid {
+                            Some(v) => v,
+                            None => match self.streams.peek_flushable() {
+                                Some(v) => v,
+                                // No stream is flushable
+                                None => continue,
+                            },
+                        };
+
+                        let stream = match self.streams.get_mut(stream_id) {
                             Some(v) if !v.send.is_stopped() => v,
                             _ => {
                                 // Drop the token: stream can't be sent
@@ -5692,7 +5655,7 @@ impl Connection {
                             },
                         };
 
-                        let stream_off = stream.send.off_front();
+                        let stream_off = off.unwrap_or(stream.send.off_front());
 
                         // Encode the frame.
                         //
@@ -5709,7 +5672,7 @@ impl Connection {
                         // available information.
                         let hdr_off = b.off();
                         let hdr_len = 1 + // frame type
-                            octets::varint_len(sid as u64) + // stream_id
+                            octets::varint_len(stream_id) + // stream_id
                             octets::varint_len(stream_off) + // offset
                             2; // length, always encode as 2-byte varint
 
@@ -5721,7 +5684,7 @@ impl Connection {
                         //     },
                         // };
                         let mut max_len = left.saturating_sub(hdr_len);
-                        max_len = cmp::min(len_to_write, max_len);
+                        max_len = cmp::min(len_to_write.unwrap_or(max_len), max_len);
 
                         let (mut stream_hdr, mut stream_payload) =
                             b.split_at(hdr_off + hdr_len)?;
@@ -5731,13 +5694,17 @@ impl Connection {
                             .send
                             .emit(&mut stream_payload.as_mut()[..max_len])?;
 
-                        if len < len_to_write {
-                            let token = StreamData::Stream{
-                                sid,
-                                len: len_to_write - len
-                            };
-                            // trace!("[pid={send_pid}] Push back Stream {token:?}, consumed {len} B");
-                            stream_queue.push_front(token);
+                        // Don't requeue if len_to_write is None
+                        if let Some(len_to_write) = len_to_write {
+                            if len < len_to_write {
+                                let token = DataToken::Stream{
+                                    sid,
+                                    len: Some(len_to_write - len),
+                                    off: off.map(|off| off + len as u64),
+                                };
+                                // trace!("[pid={send_pid}] Push back Stream {token:?}, consumed {len} B");
+                                stream_queue.push_front(token);
+                            }
                         }
 
                         if len == 0 {
@@ -5754,7 +5721,7 @@ impl Connection {
                         stream_hdr.skip(hdr_off)?;
 
                         frame::encode_stream_header(
-                            sid as u64,
+                            stream_id,
                             stream_off,
                             len as u64,
                             fin,
@@ -5765,7 +5732,7 @@ impl Connection {
                         b.skip(hdr_len + len)?;
 
                         let frame = frame::Frame::StreamHeader {
-                            stream_id: sid as u64,
+                            stream_id: stream_id,
                             offset: stream_off,
                             length: len,
                             fin,
@@ -5776,149 +5743,7 @@ impl Connection {
                             in_flight = true;
                             has_data = true;
                         } else {
-                            warn!("failed to push StreamData::Stream");
-                        }
-                    },
-
-                    //TODO: add !dgram_emitted?
-                    StreamData::DupStream { mut buf, sid } if send_data && (consider_standby_paths || !path.is_standby()) => {
-                        //TODO: Trafic Control!
-                        let stream_off = buf.off();
-
-                        let hdr_off = b.off();
-                        let hdr_len = 1 + // frame type
-                            octets::varint_len(sid as u64) + // stream_id
-                            octets::varint_len(stream_off) + // offset
-                            2; // length, always encode as 2-byte varint
-
-                        let max_len = match left.checked_sub(hdr_len) {
-                            Some(v) => v,
-                            None => {
-                                continue;
-                            },
-                        };
-
-                        let (mut stream_hdr, mut stream_payload) = b.split_at(hdr_off + hdr_len)?;
-
-                        // Write stream data into the packet buffer.
-                        // split buffer into available packet length, write buffer to packet
-                        let (len, fin) = buf.emit(&mut stream_payload.as_mut()[..max_len])?;
-
-                        //if only partial amount has been taken
-                        if !buf.is_empty() {
-                            stream_queue.push_front(StreamData::DupStream { buf, sid });
-                        }
-
-                        // Encode the frame's header.
-                        //
-                        // Due to how `OctetsMut::split_at()` works, `stream_hdr` starts
-                        // from the initial offset of `b` (rather than the current
-                        // offset), so it needs to be advanced to the initial frame
-                        // offset.
-                        stream_hdr.skip(hdr_off)?;
-
-                        frame::encode_stream_header(
-                            sid as u64,
-                            stream_off,
-                            len as u64,
-                            fin,
-                            &mut stream_hdr,
-                        )?;
-
-                        // Advance the packet buffer's offset.
-                        b.skip(hdr_len + len)?;
-
-                        let frame = frame::Frame::StreamHeader {
-                            stream_id: sid as u64,
-                            offset: stream_off,
-                            length: len,
-                            fin,
-                        };
-
-                        if push_frame_to_pkt!(b, frames, frame, left) {
-                            ack_eliciting = true;
-                            in_flight = true;
-                            has_data = true;
-                        }
-
-                    },
-
-                    StreamData::StreamOff { sid, off, len: len_to_write } if send_data && (consider_standby_paths || !path.is_standby()) => {
-                        if len_to_write == 0 {
-                            continue;
-                        }
-                        let stream = match self.streams.get_mut(sid as u64) {
-                            Some(v) if !v.send.is_stopped() => v,
-                            _ => continue,
-                        };
-
-                        let stream_off = off;
-
-                        let hdr_off = b.off();
-                        let hdr_len = 1 + // frame type
-                            octets::varint_len(sid as u64) + // stream_id
-                            octets::varint_len(stream_off) + // offset
-                            2; // length, always encode as 2-byte varint
-
-                        let max_len = match left.checked_sub(hdr_len) {
-                            Some(v) => std::cmp::min(v, len_to_write),
-                            None => {
-                                let e = StreamData::StreamOff{
-                                    sid,
-                                    off,
-                                    len: len_to_write,
-                                };
-                                // trace!("[pid={send_pid}] Push back StreamOff since left={left} < hdr_len={hdr_len}");
-                                stream_queue.push_front(e);
-                                continue;
-                            },
-                        };
-
-                        let (mut stream_hdr, mut stream_payload) =
-                            b.split_at(hdr_off + hdr_len)?;
-
-                        debug!("pid={send_pid} Trying StreamOff: {sid} {off} {len_to_write}, max_len={max_len}");
-
-                        // Write stream data into the packet buffer.
-                        let (len, fin) = stream
-                            .send
-                            .emit_from_off(&mut stream_payload.as_mut()[..max_len], off)?;
-
-                        // Encode the frame's header.
-                        stream_hdr.skip(hdr_off)?;
-
-                        frame::encode_stream_header(
-                            sid as u64,
-                            stream_off,
-                            len as u64,
-                            fin,
-                            &mut stream_hdr,
-                        )?;
-
-                        // Advance the packet buffer's offset.
-                        b.skip(hdr_len + len)?;
-
-                        let frame = frame::Frame::StreamHeader {
-                            stream_id: sid as u64,
-                            offset: stream_off,
-                            length: len,
-                            fin,
-                        };
-
-                        if push_frame_to_pkt!(b, frames, frame, left) {
-                            ack_eliciting = true;
-                            in_flight = true;
-                            has_data = true;
-                        }
-
-                        if len < len_to_write {
-                            let token = StreamData::StreamOff{
-                                sid,
-                                off: off + len as u64,
-                                len: len_to_write - len
-                            };
-                            // trace!("[pid={send_pid}] Push back StreamOff {token:?}, consumed {len} B");
-                            stream_queue.push_front(token);
+                            warn!("failed to push StreamData::Stream; should I requeue the token?");
                         }
                     },
 
@@ -10014,14 +9839,62 @@ impl Connection {
     // }
 
 
-    // todo: take frame scheduler only
-    // pub fn run_frame_schedulers(&mut self, schedulers: Vec<Box<dyn scheduler::FrameScheduler>>) -> Result<()> {
-    //     for mut scheduler in schedulers {
-    //         let _res = scheduler.schedule(self)?;
-    //     }
+    /// Execute a frame-based scheduling round
+    pub fn run_frame_schedulers(&mut self, schedulers: &mut [scheduler::SchedulerImpl]) -> Result<()> {
+        scheduler::process_lost_frames(self, packet::Epoch::Application);
 
-    //     Ok(())
-    // }
+        let mut state = scheduler::MPConnState::new(self);
+
+        let initial_state_str = if log_enabled!(log::Level::Trace) {
+            Some(state.to_string())
+        } else {
+            None 
+        };
+
+        let mut i = 0;
+        for scheduler in schedulers {
+            match scheduler {
+                scheduler::SchedulerImpl::Packet(_) => panic!("use with frame schedulers only"),
+                scheduler::SchedulerImpl::Frame(ref mut scheduler) => {
+                    match scheduler.schedule(&mut state) {
+                        // Ok(_) => (),
+                        // Err(Error::Done) => (), // done scheduling
+                        Err(e) if e != Error::Done => return Err(e),
+                        _ => (),
+                    }
+                }
+                scheduler::SchedulerImpl::SimPacket(ref mut scheduler) => {
+                    loop {
+                        let (pid, token) = match scheduler.next_path(&mut state) {
+                            Ok(v) => v,
+                            Err(Error::Done) => break, // done scheduling
+                            Err(e) => return Err(e),
+                        };
+                        state.push_token_and_adjust_state(pid, token)?;
+                    }
+                },
+            }
+
+            if log_enabled!(log::Level::Trace) {
+                trace!("[Scheduler {i}] {} => {}", initial_state_str.as_ref().unwrap(), state);
+            }
+            i += 1;
+        }
+
+
+        for (pid, path) in state.paths {
+            let (data_queue, control_queue) = path.queues();
+            let p = self.paths.get_mut(pid).unwrap();
+            p.stream_sched_buf = Some(data_queue);
+            p.frame_sched_buf = Some(control_queue);
+        }
+
+        // TODO: warn if datagram queue is long but no datagram token are scheduled
+
+        // TODO: check that all control frames were assigned
+
+        Ok(())
+    }
 }
 
 /// Maps an `Error` to `Error::Done`, or itself.

@@ -1,13 +1,9 @@
-use std::{collections::VecDeque, net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, time::Duration};
 
 use crate::{
-    frame::{self, Frame},
-    packet::{self, Epoch},
-    path::{Path, StreamData},
-    Connection, SendInstructions,
+    packet::Epoch, path::Path, scheduler::DataToken, Connection, Error,
+    SendInstructions,
 };
-
-use super::ControlFrameConstructor;
 
 const IDLE_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
 const DUP_ACK: bool = false;
@@ -76,7 +72,7 @@ impl super::PacketScheduler for MinRTT {
             );
         }
 
-        path.map(|p| (p.local_addr(), p.peer_addr(), instr))
+        path.map(|p: &Path| (p.local_addr(), p.peer_addr(), instr))
     }
 
     fn pop_scheduling_decisions(&mut self) -> super::SchedulingDecisions {
@@ -133,193 +129,154 @@ fn packet_get_best_path(conn: &Connection) -> Option<(usize, &Path)> {
     }
 }
 
-impl super::FrameScheduler for MinRTT {
-    fn schedule(&mut self, conn: &mut Connection) -> crate::Result<()> {
-        let mut ordered_paths: Vec<(usize, usize, Duration)> = conn
+// TODO: Also suited better for the per-packet algo, right?
+// impl super::FrameScheduler for MinRTT {
+//     fn schedule(&mut self, state: &mut super::MPConnState) -> crate::Result<()> {
+//         let mut ordered_paths: Vec<(usize, usize, Duration)> = state
+//             .paths
+//             .iter()
+//             .map(|(pid, p)| (*pid, p.cwnd_av, p.rtt))
+//             .collect();
+//         ordered_paths.sort_by(|(_, _, a), (_, _, b)| a.partial_cmp(&b).unwrap());
+//         ordered_paths.reverse();
+
+//         for (pid, mut cwnd, _) in ordered_paths {
+//             // TODO: assign control frames
+
+//             let mut stream_sched_buf: VecDeque<DataToken> = VecDeque::new();
+
+//             // TODO: reenable datagram support
+//             // let max_dgram_len = conn.dgram_max_writable_len();
+//             // let dgrams_to_emit = max_dgram_len.is_some();
+//             // let stream_to_emit = conn.streams.has_flushable();
+
+//             // //TODO: think //about when to //send datagrams
+//             // let do_dgram = dgrams_to_emit && (conn.emit_dgram || !stream_to_emit);
+//             // if do_dgram && path_active && !is_closing {
+//             //     for _ in 0..conn.dgram_send_queue.len() {
+//             //         let frame = DataToken::Dgram { id: None };
+//             //         stream_sched_buf.push_back(frame);
+//             //     }
+//             // }
+
+//             //Push streams
+//             'outer: for (noninc_queue, inc_queue) in
+//                 conn.streams.flushable.values()
+//             {
+//                 for stream in noninc_queue {
+//                     let sid = stream.0;
+//                     let (stream_size, stream_off) = match stream_sizes.get(&sid) {
+//                         Some(v) => *v,
+//                         None => continue,
+//                     };
+
+//                     let send_len = std::cmp::min(cwnd, stream_size as usize);
+//                     if send_len == 0 {
+//                         continue;
+//                     }
+//                     let token = DataToken::Stream {
+//                         sid: Some(sid),
+//                         off: Some(stream_off),
+//                         len: send_len,
+//                     };
+//                     stream_sizes.insert(
+//                         sid,
+//                         (
+//                             stream_size - send_len as u64,
+//                             stream_off + send_len as u64,
+//                         ),
+//                     );
+//                     debug!("noninc, pid={pid} cwnd={cwnd} scheduled {token:?}, size={stream_size}");
+//                     cwnd -= send_len;
+//                     stream_sched_buf.push_back(token);
+
+//                     if cwnd == 0 {
+//                         break 'outer;
+//                     }
+//                 }
+//                 for stream in inc_queue {
+//                     let sid = *stream;
+//                     let stream_size = match stream_sizes.get(&sid) {
+//                         Some(v) => v.0,
+//                         None => continue,
+//                     };
+//                     let stream_off = match stream_sizes.get(&sid) {
+//                         Some(v) => v.1,
+//                         None => continue,
+//                     };
+
+//                     let send_len = std::cmp::min(cwnd, stream_size as usize);
+//                     if send_len == 0 {
+//                         continue;
+//                     }
+//                     let token = DataToken::StreamOff {
+//                         sid,
+//                         off: stream_off,
+//                         len: send_len,
+//                     };
+//                     stream_sizes.insert(
+//                         sid,
+//                         (
+//                             stream_size - send_len as u64,
+//                             stream_off + send_len as u64,
+//                         ),
+//                     );
+//                     debug!("inc, pid={pid} cwnd={cwnd} scheduled {token:?}, size={stream_size}");
+//                     cwnd -= send_len;
+//                     stream_sched_buf.push_back(token);
+//                     //println!("scheduled to stream queue!");
+
+//                     if cwnd == 0 {
+//                         break 'outer;
+//                     }
+//                 }
+//             }
+
+//             let path = conn.paths.get_mut(pid).expect(
+//                 "failed to get mutable best path after deriving scheduling decision",
+//             );
+
+//             //println!("I scheduled these frames {:?} to path {}", frame_sched_buf, pid);
+//             //println!("I scheduled this {:?} to path {}", stream_sched_buf, pid);
+//             if DUP_ACK {
+//                 path.frame_sched_buf = match path.frame_sched_buf.take() {
+//                     Some(mut v) => {
+//                         v.append(&mut frame_sched_buf);
+//                         Some(v)
+//                     },
+//                     None => Some(frame_sched_buf),
+//                 };
+//             } else {
+//                 path.frame_sched_buf = Some(frame_sched_buf);
+//             }
+//             path.stream_sched_buf = Some(stream_sched_buf);
+//         }
+
+//         Ok(())
+//     }
+// }
+
+impl super::SimulatedPacketScheduler for MinRTT {
+    fn next_path(
+        &mut self, state: &mut super::MPConnState,
+    ) -> crate::Result<(usize, DataToken)> {
+        let sid = state.highest_prio_stream().ok_or(Error::Done)?;
+
+        let (pid, path) = state
             .paths
-            .iter()
-            .map(|p| (p.0, p.1.recovery.cwnd_available(), p.1.recovery.rtt()))
-            .collect();
-        ordered_paths.sort_by(|p1, p2| p1.2.partial_cmp(&p2.2).unwrap());
-        ordered_paths.reverse();
+            .iter_mut()
+            .filter(|(_, p)| p.cwnd_av > 0)
+            .min_by(|(_, a), (_, b)| a.rtt.partial_cmp(&b.rtt).unwrap())
+            .ok_or(Error::Done)?;
 
-        let mut cf_generator = ControlFrameConstructor::new(conn);
+        // Send all control frames on the fastest path
+        path.control_queue.append(&mut state.common_control_frames);
 
-        super::process_lost_frames(conn, packet::Epoch::Application);
-
-        for (pid, mut cwnd, _) in ordered_paths {
-            cf_generator.switch_path(); // Reset all path-related fields
-
-            //TODO: for some reason we are stuck in the handshake epoch
-            let pkt_type = conn.write_pkt_type(pid)?;
-            let epoch = pkt_type.to_epoch()?;
-            if pkt_type != packet::Type::Short
-                || epoch != packet::Epoch::Application
-            {
-                debug!(
-                    "MinRTT called for pkt_type {pkt_type:?} and epoch {epoch:?}"
-                );
-            }
-
-            if pkt_type != packet::Type::Short {
-                //Only schedule on paths where we send 1-RTT packets; until then multipath is not enabled and we do not need to schedule anything!
-                continue;
-            }
-
-            //Process Lost Frames
-            //TODO: does this need to be done on all paths?? What about the epoch?
-            // super::process_lost_frames(conn, epoch);
-
-            let is_closing = conn.local_error().is_some();
-            let path = conn.paths.get(pid).expect(
-                "failed to get mutable best path after deriving scheduling decision",
-            );
-            let path_active = path.active();
-
-            let mut frame_sched_buf: VecDeque<Frame> = VecDeque::new();
-            //TODO: for some reason only tries to schedule some frames??
-            //What about congestion control?
-            //println!("trying to get frames to schedule now!");
-            while let Some(frame) = cf_generator.get(conn, pid, pkt_type, epoch) {
-                //println!("I am trying to schedule a frame: {:?}", frame);
-                //TODO: only check frames that are congestion controlled
-                //cwnd_check
-                let frame_size = frame.wire_len();
-                //TODO: ignore when acks
-                if cwnd > frame_size {
-                    cwnd -= frame_size;
-
-                    frame_sched_buf.push_back(frame);
-                } else {
-                    // TODO: use continue?
-                    break;
-                }
-            }
-
-            let mut stream_sched_buf: VecDeque<StreamData> = VecDeque::new();
-            //TODO: schedule stream data stuff as well, with congestion control in mind!
-            let mut stream_sizes = conn.streams.get_stream_sizes();
-            //println!("Stream_sizes: {:?}", stream_sizes);
-
-            // Push Crypto Frames: is not called as far as I can see
-            let crypto_space = conn.pkt_num_spaces.crypto.get_mut(epoch);
-            if crypto_space.crypto_stream.is_flushable()
-                && path_active
-                && !is_closing
-            {
-                let len = frame::MAX_CRYPTO_OVERHEAD; //TODO: change to something that makes sense
-                let frame = StreamData::Crypto { len };
-                stream_sched_buf.push_back(frame);
-                debug!("Pushed crypto frame");
-            }
-
-            //Push DGRAM Frames
-            let max_dgram_len = conn.dgram_max_writable_len();
-            let dgrams_to_emit = max_dgram_len.is_some();
-            let stream_to_emit = conn.streams.has_flushable();
-
-            //TODO: think //about when to //send datagrams
-            let do_dgram = dgrams_to_emit && (conn.emit_dgram || !stream_to_emit);
-            if do_dgram && path_active && !is_closing {
-                for _ in 0..conn.dgram_send_queue.len() {
-                    let frame = StreamData::Dgram { id: None };
-                    stream_sched_buf.push_back(frame);
-                }
-            }
-
-            //Push streams
-            'outer: for (noninc_queue, inc_queue) in
-                conn.streams.flushable.values()
-            {
-                for stream in noninc_queue {
-                    let sid = stream.0;
-                    let (stream_size, stream_off) = match stream_sizes.get(&sid) {
-                        Some(v) => *v,
-                        None => continue,
-                    };
-
-                    let send_len = std::cmp::min(cwnd, stream_size as usize);
-                    if send_len == 0 {
-                        continue;
-                    }
-                    let token = StreamData::StreamOff {
-                        sid,
-                        off: stream_off,
-                        len: send_len,
-                    };
-                    stream_sizes.insert(
-                        sid,
-                        (
-                            stream_size - send_len as u64,
-                            stream_off + send_len as u64,
-                        ),
-                    );
-                    debug!("noninc, pid={pid} cwnd={cwnd} scheduled {token:?}, size={stream_size}");
-                    cwnd -= send_len;
-                    stream_sched_buf.push_back(token);
-
-                    if cwnd == 0 {
-                        break 'outer;
-                    }
-                }
-                for stream in inc_queue {
-                    let sid = *stream;
-                    let stream_size = match stream_sizes.get(&sid) {
-                        Some(v) => v.0,
-                        None => continue,
-                    };
-                    let stream_off = match stream_sizes.get(&sid) {
-                        Some(v) => v.1,
-                        None => continue,
-                    };
-
-                    let send_len = std::cmp::min(cwnd, stream_size as usize);
-                    if send_len == 0 {
-                        continue;
-                    }
-                    let token = StreamData::StreamOff {
-                        sid,
-                        off: stream_off,
-                        len: send_len,
-                    };
-                    stream_sizes.insert(
-                        sid,
-                        (
-                            stream_size - send_len as u64,
-                            stream_off + send_len as u64,
-                        ),
-                    );
-                    debug!("inc, pid={pid} cwnd={cwnd} scheduled {token:?}, size={stream_size}");
-                    cwnd -= send_len;
-                    stream_sched_buf.push_back(token);
-                    //println!("scheduled to stream queue!");
-
-                    if cwnd == 0 {
-                        break 'outer;
-                    }
-                }
-            }
-
-            let path = conn.paths.get_mut(pid).expect(
-                "failed to get mutable best path after deriving scheduling decision",
-            );
-
-            //println!("I scheduled these frames {:?} to path {}", frame_sched_buf, pid);
-            //println!("I scheduled this {:?} to path {}", stream_sched_buf, pid);
-            if DUP_ACK {
-                path.frame_sched_buf = match path.frame_sched_buf.take() {
-                    Some(mut v) => {
-                        v.append(&mut frame_sched_buf);
-                        Some(v)
-                    },
-                    None => Some(frame_sched_buf),
-                };
-            } else {
-                path.frame_sched_buf = Some(frame_sched_buf);
-            }
-            path.stream_sched_buf = Some(stream_sched_buf);
-        }
-
-        Ok(())
+        let token = DataToken::Stream {
+            sid: Some(sid),
+            len: Some(path.cwnd_av),
+            off: None,
+        };
+        Ok((*pid, token))
     }
 }

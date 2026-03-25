@@ -233,6 +233,12 @@ impl StreamMap {
     //    &self.flushable
     //}
 
+    /// Returns an iterator over the streams
+    pub fn iter_streams(&self) -> impl Iterator<Item = (&u64, &Stream)> {
+        self.streams.iter() 
+    }
+
+
     pub fn remove_spent_flushables(&mut self) {
         //TODO: take ownership of flushable queue by encapsulating it within an Option; requires (probably) extensive changes in methods, and while less efficient this works, too
         let mut flushable = self.flushable.clone();
@@ -1745,6 +1751,10 @@ impl SendBuf {
         }
 
         Ok((self.max_data - self.off) as usize)
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
     }
 }
 

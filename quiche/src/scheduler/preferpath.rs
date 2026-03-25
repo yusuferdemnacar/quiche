@@ -5,9 +5,7 @@ use std::{
 
 use crate::{
     frame::{self, Frame},
-    packet,
-    path::StreamData,
-    Connection, Error, Type,
+    packet, Connection, Error, Type,
 };
 
 #[derive(Debug)]
@@ -46,7 +44,7 @@ impl super::FrameScheduler for PreferPath {
 
         let dgrams_early_retrans =
             self.get_dgrams_early_retransmit(conn, preferred_pid, now);
-        if let Some(StreamData::Dgram { id: Some(id) }) =
+        if let Some(DataToken::Dgram { id: Some(id) }) =
             dgrams_early_retrans.last()
         {
             trace!(
@@ -157,7 +155,7 @@ impl super::FrameScheduler for PreferPath {
                 path_control_frames.push_front(frame);
             }
 
-            let mut stream_sched_buf: VecDeque<StreamData> =
+            let mut stream_sched_buf: VecDeque<DataToken> =
                 if pid != &preferred_pid {
                     VecDeque::from(dgrams_early_retrans.clone())
                 } else {
@@ -172,7 +170,7 @@ impl super::FrameScheduler for PreferPath {
                 && !is_closing
             {
                 let len = frame::MAX_CRYPTO_OVERHEAD; //TODO: change to something that makes sense
-                let frame = StreamData::Crypto { len };
+                let frame = DataToken::Crypto { len };
                 stream_sched_buf.push_back(frame);
                 debug!("Pushed crypto frame");
             }
@@ -264,7 +262,7 @@ impl super::FrameScheduler for PreferPath {
             let mut stream_sched_buf =
                 path.stream_sched_buf.take().unwrap_or_default();
             for _ in 0..conn.dgram_send_queue.len() {
-                let frame = StreamData::Dgram { id: None };
+                let frame = DataToken::Dgram { id: None };
                 stream_sched_buf.push_back(frame);
             }
             path.stream_sched_buf = Some(stream_sched_buf);
@@ -281,7 +279,7 @@ impl PreferPath {
     // on another path. Remember to update `conn.scheduler.pp_state.start_dgram_id`.
     fn get_dgrams_early_retransmit(
         &self, conn: &Connection, pid: usize, now: Instant,
-    ) -> Vec<StreamData> {
+    ) -> Vec<DataToken> {
         if let Ok(p) = conn.paths.get(pid) {
             let timeout = p.recovery.rtt()
                 + p.recovery.rttvar() * 4
@@ -301,7 +299,7 @@ impl PreferPath {
                     })
                 })
                 .filter_map(|id| id.filter(|id| id > &start_dgram_id))
-                .map(|id| StreamData::Dgram { id: Some(id) })
+                .map(|id| DataToken::Dgram { id: Some(id) })
                 .collect()
         } else {
             Vec::new()

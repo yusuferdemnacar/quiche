@@ -6,7 +6,7 @@ use std::{
 use crate::{
     frame::{self, Frame},
     packet,
-    path::StreamData,
+    path::DataToken,
     Connection, Error, Type,
 };
 
@@ -125,7 +125,7 @@ impl super::FrameScheduler for Proxy {
                 path_control_frames.push_front(frame);
             }
 
-            let mut stream_sched_buf: VecDeque<StreamData> = VecDeque::new();
+            let mut stream_sched_buf: VecDeque<DataToken> = VecDeque::new();
             //TODO: schedule stream data stuff as well, with congestion control in mind!
 
             // Push Crypto Frames: is not called as far as I can see
@@ -135,7 +135,7 @@ impl super::FrameScheduler for Proxy {
                 && !is_closing
             {
                 let len = frame::MAX_CRYPTO_OVERHEAD; //TODO: change to something that makes sense
-                let frame = StreamData::Crypto { len };
+                let frame = DataToken::Crypto { len };
                 stream_sched_buf.push_back(frame);
                 debug!("Pushed crypto frame");
             }
@@ -193,7 +193,7 @@ impl super::FrameScheduler for Proxy {
             if let Some(pid) = self.flow_path.get(&e.flow) {
                 if let Some(av_cwnd) = av_cwnds.get_mut(pid) {
                     if e.data.len() < *av_cwnd {
-                        let frame = StreamData::Dgram { id: Some(e.id) };
+                        let frame = DataToken::Dgram { id: Some(e.id) };
                         conn.paths
                             .get_mut(*pid)
                             .unwrap()
@@ -219,7 +219,7 @@ impl super::FrameScheduler for Proxy {
                 for (pid, _, _) in av_pids.iter() {
                     let av_cwnd = av_cwnds.get_mut(pid).unwrap();
                     if e.data.len() < *av_cwnd {
-                        let frame = StreamData::Dgram { id: Some(e.id) };
+                        let frame = DataToken::Dgram { id: Some(e.id) };
                         conn.paths
                             .get_mut(*pid)
                             .unwrap()

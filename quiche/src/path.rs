@@ -24,7 +24,6 @@
 // NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 // SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use core::fmt;
 use std::time;
 
 use std::collections::BTreeMap;
@@ -42,6 +41,7 @@ use crate::recovery;
 use crate::recovery::HandshakeStatus;
 
 use crate::frame::Frame;
+use crate::scheduler;
 
 /// The different states of the path validation.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -60,32 +60,6 @@ pub enum PathValidationState {
 
     /// The path has been validated.
     Validated,
-}
-
-/// used for scheduling stream data
-#[derive(Clone, Debug)]
-pub enum StreamData {
-    /// to use emit method for a given Stream ID
-    
-    Stream {
-        sid: u64,
-        len: usize,
-    }, //NOTE: possibly change sid to SendBuf Struct/StreamStruct
-    //reference
-    Crypto { len: usize },
-
-    Dgram { id: Option<u64> },
-
-    /// to take data from the given RangeBuffer
-    DupStream {
-        buf: crate::stream::RangeBuf,
-        sid: u64,
-    },
-    StreamOff {
-        sid: u64,
-        off: u64,
-        len: usize,
-    }
 }
 
 // impl fmt::Debug for StreamData {
@@ -334,7 +308,7 @@ pub struct Path {
 
     owd_phase_shift: Option<time::Duration>,
 
-    pub stream_sched_buf: Option<VecDeque<StreamData>>,
+    pub stream_sched_buf: Option<VecDeque<scheduler::DataToken>>,
 
     pub frame_sched_buf: Option<VecDeque<Frame>>,
 }

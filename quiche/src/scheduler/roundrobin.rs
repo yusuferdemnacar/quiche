@@ -1,10 +1,7 @@
-use std::{collections::VecDeque, net::SocketAddr};
+use std::net::SocketAddr;
 
 use crate::{
-    frame::{self, Frame},
-    packet,
-    path::StreamData,
-    Connection, PathStatus, SendInstructions,
+    scheduler::DataToken, Connection, Error, PathStatus, SendInstructions,
 };
 
 #[derive(Debug, Default)]
@@ -138,128 +135,80 @@ impl RoundRobin {
     }
 }
 
+// How should this be implemented?
+// Per-packet round-robin: use simulation loop and give back path but not stream_id
+// Batch round-robin: assign L bytes to each path
 impl super::FrameScheduler for RoundRobin {
-    fn schedule(&mut self, conn: &mut Connection) -> crate::Result<()> {
-        let mut cf_generator = super::ControlFrameConstructor::new(conn);
-
-        super::process_lost_frames(conn, packet::Epoch::Application);
-
-        let av_pids: Vec<usize> = conn
-            .paths
-            .iter()
-            .filter(|(_, p)| p.active())
-            .map(|(pid, _)| pid)
-            .collect();
-
-        let send_pid: usize = *av_pids
-            .iter()
-            .find(|pid| **pid > self.prev_pid)
-            .unwrap_or(&av_pids[0]);
-
-        let all_pids: Vec<_> = conn
-            .paths
-            .iter()
-            // .filter(|(pid, p)| p.active())
-            .map(|(pid, _)| pid)
-            .collect();
-
-        // Schedule control frames
-        for pid in all_pids {
-            cf_generator.switch_path(); // Reset all path-related fields
-
-            //TODO: for some reason we are stuck in the handshake epoch
-            let pkt_type = match conn.write_pkt_type(pid) {
-                Ok(v) => v,
-                Err(e) => {
-                    debug!("[pid={pid}] no pkt type: {e}");
-                    // empty frame and stream queue?
-                    continue;
-                },
+    fn schedule(&mut self, state: &mut super::MPConnState) -> crate::Result<()> {
+        // Down-side of this approach: if not enough data is ready to be sent, data is only sent on the first path.
+        for (pid, path) in state.paths.iter_mut() {
+            let token = DataToken::Stream {
+                sid: None,
+                len: Some(path.cwnd_av),
+                off: None,
             };
-
-            let epoch = pkt_type.to_epoch().expect("to_epoch");
-            if pkt_type != packet::Type::Short
-                || epoch != packet::Epoch::Application
-            {
-                debug!(
-                    "RoundRobin called for pkt_type {pkt_type:?} and epoch {epoch:?}"
-                );
-            }
-
-            if pkt_type != packet::Type::Short {
-                //Only schedule on paths where we send 1-RTT packets; until then multipath is not enabled and we do not need to schedule anything!
-                continue;
-            }
-
-            //Process Lost Frames
-            //TODO: does this need to be done on all paths?? What about the epoch?
-            // super::process_lost_frames(conn, epoch);
-
-            let is_closing = conn.local_error().is_some();
-            let path = conn.paths.get(pid).expect(
-                "failed to get mutable best path after deriving scheduling decision",
-            );
-            let path_active = path.active();
-
-            let mut frame_sched_buf: VecDeque<Frame> = VecDeque::new();
-            //TODO: for some reason only tries to schedule some frames??
-            //What about congestion control?
-            //println!("trying to get frames to schedule now!");
-            while let Some(frame) = cf_generator.get(conn, pid, pkt_type, epoch) {
-                //println!("I am trying to schedule a frame: {:?}", frame);
-                //TODO: only check frames that are congestion controlled
-                //cwnd_check
-                // let frame_size = frame.wire_len();
-                // TODO: look at cwnd
-                //TODO: ignore when acks
-                trace!("[{pid}] Schedule {frame:?}");
-                frame_sched_buf.push_back(frame);
-            }
-
-            let mut stream_sched_buf: VecDeque<StreamData> = VecDeque::new();
-            //TODO: schedule stream data stuff as well, with congestion control in mind!
-            // let stream_sizes = conn.streams.get_stream_sizes();
-            //println!("Stream_sizes: {:?}", stream_sizes);
-
-            // Push Crypto Frames: is not called as far as I can see
-            let crypto_space = conn.pkt_num_spaces.crypto.get_mut(epoch);
-            if crypto_space.crypto_stream.is_flushable()
-                && path_active
-                && !is_closing
-            {
-                let len = frame::MAX_CRYPTO_OVERHEAD; //TODO: change to something that makes sense
-                let frame = StreamData::Crypto { len };
-                stream_sched_buf.push_back(frame);
-                debug!("Pushed crypto frame");
-            }
-
-            //Push DGRAM Frames
-            // let max_dgram_len = conn.dgram_max_writable_len();
-            // let dgrams_to_emit = max_dgram_len.is_some();
-            // let stream_to_emit = conn.streams.has_flushable();
-
-            //TODO: think //about when to //send datagrams
-            // if do_dgram && path_active && !is_closing {
-            let dgram_send_queue_len = conn.dgram_send_queue.len();
-            if dgram_send_queue_len > 0 && send_pid == pid {
-                for _ in 0..dgram_send_queue_len {
-                    let frame = StreamData::Dgram { id: None };
-                    trace!("[{pid}] Schedule dgram {frame:?}");
-                    stream_sched_buf.push_back(frame);
-                }
-                self.prev_pid = send_pid;
-            } else {
-                trace!("[{pid}] Don't schedule dgram: queue_len={dgram_send_queue_len}, send_pid={send_pid}");
-            }
-
-            // TODO: also handle STREAM frames
-            let path = conn.paths.get_mut(pid).expect(
-                "failed to get mutable best path after deriving scheduling decision",
-            );
-            path.frame_sched_buf = Some(frame_sched_buf);
-            path.stream_sched_buf = Some(stream_sched_buf);
+            path.data_queue.push_back(token);
         }
 
+        // let pids: Vec<usize> = state.paths.keys().copied().collect();
+
+        // let (pid, path) = state.paths
+        //     .iter()
+        //     .find_or_first(|(pid, _)| **pid > self.prev_pid)
+        //     .ok_or(Error::InvalidState)?;
+
+        // let pids: Vec<_> = state.paths.keys().copied().collect();
+
+        // let prev_pid_idx = state.paths
+        //     .iter()
+        //     .find_position(|(pid, _)| **pid > self.prev_pid)
+        //     .map(|(pid, _)| pid)
+        //     .unwrap_or(0);
+
+        // for i in 0..pids.len() {
+        //     let idx = prev_pid_idx + i
+        // }
+
+        // Schedule control frames
+        // TODO: reenable datagram handling
+        // let dgram_send_queue_len = conn.dgram_send_queue.len();
+        // if dgram_send_queue_len > 0 && send_pid == pid {
+        //     for _ in 0..dgram_send_queue_len {
+        //         let frame = StreamData::Dgram { id: None };
+        //         trace!("[{pid}] Schedule dgram {frame:?}");
+        //         stream_sched_buf.push_back(frame);
+        //     }
+        //     self.prev_pid = send_pid;
+        // } else {
+        //     trace!("[{pid}] Don't schedule dgram: queue_len={dgram_send_queue_len}, send_pid={send_pid}");
+        // }
+
+        // TODO: also handle STREAM frames
+
         Ok(())
+    }
+}
+
+impl super::SimulatedPacketScheduler for RoundRobin {
+    fn next_path(
+        &mut self, state: &mut super::MPConnState,
+    ) -> crate::Result<(usize, DataToken)> {
+        let pid = state
+            .next_path_roundrobin(self.prev_pid)
+            .ok_or(Error::Done)?;
+        let sid = state.highest_prio_stream().ok_or(Error::Done)?;
+        if state.paths.get(&pid).unwrap().cwnd_av == 0 {
+            // The next path may have data available; need to check that one first
+            return Err(Error::Done);
+        }
+        // TODO: I would like to say "send a single (or n) packet(s) with as much stream data as possible (in each)"
+        Ok((
+            pid,
+            DataToken::Stream {
+                sid: Some(sid),
+                len: None,
+                off: None,
+            },
+        ))
     }
 }
