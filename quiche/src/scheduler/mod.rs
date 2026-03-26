@@ -106,6 +106,8 @@ pub enum FrameSchedulerAlgo {
     // PreferPath,
     // /// Multipath proxy frame scheduler
     // Proxy,
+    /// The Earliest-Completion First scheduler
+    ECF,
     /// The Stream-Aware ECF frame scheduler
     SAECF,
     // /// Improves the performance of a selected stream.
@@ -124,6 +126,7 @@ impl std::str::FromStr for FrameSchedulerAlgo {
             // "preferpath" => Ok(PreferPath),
             // "prefer-path" => Ok(PreferPath),
             // "proxy" => Ok(Proxy),
+            "ecf" => Ok(ECF),
             "saecf" => Ok(SAECF),
             "sa-ecf" => Ok(SAECF),
             // "priostream" => Ok(PrioStream),
@@ -140,6 +143,7 @@ impl std::fmt::Display for FrameSchedulerAlgo {
             RoundRobin => write!(f, "RoundRobin"),
             // PreferPath => write!(f, "PreferPath"),
             // Proxy => write!(f, "Proxy"),
+            ECF => write!(f, "ECF"),
             SAECF => write!(f, "SA-ECF"),
             // PrioStream => write!(f, "PrioStream"),
         }
@@ -267,6 +271,9 @@ impl From<FrameSchedulerAlgo> for SchedulerImpl {
             // FrameSchedulerAlgo::Proxy => {
             //     SchedulerImpl::Frame(Box::new(proxy::Proxy::default()))
             // },
+            FrameSchedulerAlgo::ECF => {
+                SchedulerImpl::Frame(Box::new(ecf::ECF::default()))
+            },
             FrameSchedulerAlgo::SAECF => {
                 SchedulerImpl::Frame(Box::new(saecf::SAECF::default()))
             },
@@ -298,8 +305,9 @@ impl From<SimulatedPacketSchedulerAlgo> for SchedulerImpl {
 // mod dgram;
 mod minrtt;
 // mod redundant;
-mod saecf;
+mod ecf;
 mod fixedpath;
+mod saecf;
 // mod preferpath;
 mod priostream;
 // mod proxy;

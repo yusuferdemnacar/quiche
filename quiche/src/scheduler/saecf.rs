@@ -12,9 +12,6 @@ use crate::{
 
 const L: u64 = 1400;
 
-// Usual overhead: 40 = 21 (QUIC header) + 3 (packet number) + 16 (crypto overhead)
-const OVERHEAD: u64 = 21 + 4 + 16 + 10;
-
 #[derive(Debug, Default)]
 pub struct SAECF {
     prev_stream_id: u64,
