@@ -59,55 +59,38 @@ impl super::FrameScheduler for SAECF {
             //     };
             //     trace!("ECF {it}: streams={:?}, prev_id={}, pf={pf}, ps={ps_str} -> {result:?}", streams, self.prev_stream_id);
             // }
-            match result {
-                Some((pid, stream_id)) => {
-                    self.prev_stream_id = stream_id;
+            if let Some((pid, stream_id)) = result {
+                self.prev_stream_id = stream_id;
 
-                    let packet_size = OVERHEAD + L;
-                    let stream = streams.get_mut(&stream_id).unwrap();
-                    stream.buffered = stream.buffered.saturating_sub(packet_size);
-                    if stream.buffered == 0 {
-                        streams.remove(&stream_id);
-                    }
+                let token = DataToken::Stream {
+                    sid: Some(stream_id),
+                    len: None,
+                    off: None,
+                };
 
-                    let path = state.paths.get_mut(&pid).unwrap();
-                    path.cwnd_av =
-                        path.cwnd_av.saturating_sub(packet_size as usize);
+                state.push_token_and_adjust_state(pid, token)?;
 
-                    let token_sid = stream_id;
-                    let token_len = L as usize;
+                // We maintain a copy of non-empty streams
+                let buffered_updated =
+                    state.streams.get(&stream_id).unwrap().buffered;
+                if buffered_updated == 0 {
+                    streams.remove(&stream_id);
+                } else {
+                    streams.get_mut(&stream_id).unwrap().buffered =
+                        buffered_updated;
+                }
 
-                    // Try to merge into previous token; no difference in functionality
-                    if let Some(prev_token) = path.data_queue.back_mut() {
-                        if let DataToken::Stream {
-                            sid: Some(sid),
-                            len: Some(len),
-                            off: None,
-                        } = prev_token
-                        {
-                            if *sid == token_sid {
-                                *len += token_len;
-                            }
-                        }
-                    } else {
-                        let token = DataToken::Stream {
-                            sid: Some(token_sid),
-                            len: Some(token_len),
-                            off: None,
-                        };
-                        path.data_queue.push_back(token);
-                    }
-
-                    // Slow path can't send additional packets -> recompute ti
-                    if path.cwnd_av == 0
-                        && ps_pid.is_some()
-                        && ps_pid.unwrap() == path.id
-                    {
-                        ps_pid = self.ps_pid(state, pf_pid);
-                    }
-                },
-                None => break,
-            };
+                // Slow path can't send additional packets -> recompute ti
+                let path = state.paths.get(&pid).unwrap();
+                if path.cwnd_av == 0
+                    && ps_pid.is_some()
+                    && ps_pid.unwrap() == path.id
+                {
+                    ps_pid = self.ps_pid(state, pf_pid);
+                }
+            } else {
+                break;
+            }
         }
 
         Ok(())
@@ -254,14 +237,15 @@ impl SimulatedPacketScheduler for SAECF {
         let pf = state.paths.get(&pf_pid).unwrap();
         let ps = ps_pid.map(|pid| state.paths.get(&pid).unwrap());
         let result = self.ecf(&streams, self.prev_stream_id, &pf, &ps);
-        // if log_enabled!(log::Level::Trace) {
-        //     let ps_str = match ps {
-        //         Some(ref v) => format!("Some({v})"),
-        //         None => "None".to_string(),
-        //     };
-        //     let streams_str: Vec<_> = streams.iter().map(|(_, s)| s.to_string()).collect();
-        //     trace!("ECF: streams={streams_str:?}, prev_id={}, pf={pf}, ps={ps_str} -> {result:?}", self.prev_stream_id);
-        // }
+        if log_enabled!(log::Level::Trace) {
+            let ps_str = match ps {
+                Some(ref v) => format!("Some({v})"),
+                None => "None".to_string(),
+            };
+            let streams_str: Vec<_> =
+                streams.iter().map(|(_, s)| s.to_string()).collect();
+            trace!("ECF: streams={streams_str:?}, prev_id={}, pf={pf}, ps={ps_str} -> {result:?}", self.prev_stream_id);
+        }
 
         match result {
             Some((pid, stream_id)) => {
@@ -277,5 +261,184 @@ impl SimulatedPacketScheduler for SAECF {
             },
             None => Err(Error::Done),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use crate::scheduler::FrameScheduler;
+
+    use super::*;
+
+    fn two_paths_state() -> MPConnState {
+        let mut state = MPConnState {
+            paths: Default::default(),
+            streams: Default::default(),
+            common_control_frames: Default::default(),
+        };
+
+        let mut ps = MPPath::default();
+        ps.id = 0;
+        ps.cwnd = 5000;
+        ps.cwnd_av = 5000;
+        ps.rtt = Duration::from_millis(20);
+        state.paths.insert(ps.id, ps);
+
+        let mut pf = MPPath::default();
+        pf.id = 1;
+        pf.cwnd = 5000;
+        pf.cwnd_av = 5000;
+        pf.rtt = Duration::from_millis(10);
+        state.paths.insert(pf.id, pf);
+
+        let mut s0 = MPStream::default();
+        s0.id = 0;
+        s0.buffered = 1000;
+        state.streams.insert(s0.id, s0);
+
+        let mut s1 = MPStream::default();
+        s1.id = 4;
+        s1.buffered = 1000;
+        state.streams.insert(s1.id, s1);
+
+        state
+    }
+
+    #[test_log::test]
+    fn saecf_sim_fast_path() {
+        let mut scheduler = SAECF::default();
+        let mut state = two_paths_state();
+
+        let (pid, token) = scheduler.next_path(&mut state).unwrap();
+
+        assert_eq!(pid, 1);
+        if let DataToken::Stream { .. } = token {
+            // assert_eq!(sid, Some(0));
+        } else {
+            panic!("no stream token");
+        }
+    }
+
+    #[test_log::test]
+    fn saecf_frame_fast_path() {
+        let mut scheduler = SAECF::default();
+        let mut state = two_paths_state();
+
+        trace!("{state}");
+        scheduler.schedule(&mut state).unwrap();
+        trace!("{state}");
+
+        let p0_tokens = &state.paths.get(&0).unwrap().data_queue;
+        let p1_tokens = &state.paths.get(&1).unwrap().data_queue;
+        assert_eq!(p0_tokens.len(), 0);
+        assert_eq!(p1_tokens.len(), 2);
+    }
+
+    #[test_log::test]
+    fn saecf_frame_wait_for_pf() {
+        let mut scheduler = SAECF::default();
+        let mut state = MPConnState {
+            paths: Default::default(),
+            streams: Default::default(),
+            common_control_frames: Default::default(),
+        };
+
+        // pf is full
+        let mut pf = MPPath::default();
+        pf.id = 1;
+        pf.cwnd = 1400;
+        pf.cwnd_av = 0;
+        pf.rtt = Duration::from_millis(10);
+        state.paths.insert(pf.id, pf);
+
+        // ps is available
+        let mut ps = MPPath::default();
+        ps.id = 0;
+        ps.cwnd = 1400;
+        ps.cwnd_av = 1400;
+        ps.rtt = Duration::from_millis(100);
+        state.paths.insert(ps.id, ps);
+
+        let mut s0 = MPStream::default();
+        s0.id = 0;
+        s0.buffered = 1400;
+        state.streams.insert(s0.id, s0);
+
+        // Expected: wait for pf
+        let result = scheduler.next_path(&mut state);
+        assert!(result.is_err());
+        assert!(scheduler.waiting.contains(&0));
+    }
+
+    #[test_log::test]
+    fn saecf_use_ps_condition_a() {
+        let mut scheduler = SAECF::default();
+        let mut state = MPConnState {
+            paths: Default::default(),
+            streams: Default::default(),
+            common_control_frames: Default::default(),
+        };
+
+        // pf is full
+        let mut pf = MPPath::default();
+        pf.id = 1;
+        pf.cwnd = 1400;
+        pf.cwnd_av = 0;
+        pf.rtt = Duration::from_millis(40);
+        state.paths.insert(pf.id, pf);
+
+        // ps is available with large CWND
+        let mut ps = MPPath::default();
+        ps.id = 0;
+        ps.cwnd = 14000;
+        ps.cwnd_av = 14000;
+        ps.rtt = Duration::from_millis(100);
+        state.paths.insert(ps.id, ps);
+
+        let mut s0 = MPStream::default();
+        s0.id = 0;
+        s0.buffered = 1400;
+        state.streams.insert(s0.id, s0);
+
+        // Expected: use ps
+        let (pid, _) = scheduler.next_path(&mut state).unwrap();
+        assert_eq!(pid, 0);
+    }
+
+    #[test_log::test]
+    fn saecf_use_ps_condition_b() {
+        let mut scheduler = SAECF::default();
+        let mut state = MPConnState {
+            paths: Default::default(),
+            streams: Default::default(),
+            common_control_frames: Default::default(),
+        };
+
+        // pf is full
+        let mut pf = MPPath::default();
+        pf.id = 1;
+        pf.cwnd = 1400;
+        pf.cwnd_av = 0;
+        pf.rtt = Duration::from_millis(10);
+        state.paths.insert(pf.id, pf);
+
+        // ps is available
+        let mut ps = MPPath::default();
+        ps.id = 0;
+        ps.cwnd = 1400;
+        ps.cwnd_av = 1400;
+        ps.rtt = Duration::from_millis(20);
+        state.paths.insert(ps.id, ps);
+
+        let mut s0 = MPStream::default();
+        s0.id = 0;
+        s0.buffered = 14000;
+        state.streams.insert(s0.id, s0);
+
+        // Expected: use ps
+        let (pid, _) = scheduler.next_path(&mut state).unwrap();
+        assert_eq!(pid, 0);
     }
 }

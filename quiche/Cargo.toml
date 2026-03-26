@@ -74,6 +74,7 @@ winapi = { version = "0.3", features = ["wincrypt", "ws2def", "ws2ipdef", "ws2tc
 [dev-dependencies]
 mio = { version = "0.8", features = ["net", "os-poll"] }
 url = "1"
+test-log = { version = "0.2" }
 
 [lib]
 crate-type = ["lib", "staticlib", "cdylib"]

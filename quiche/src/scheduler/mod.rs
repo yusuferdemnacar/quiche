@@ -830,11 +830,11 @@ impl std::fmt::Display for DataToken {
                     Some(sid) => write!(f, "{sid}"),
                     None => write!(f, "n"),
                 }?;
+                if let Some(off) = off {
+                    write!(f, "+{off}B")?;
+                }
                 if let Some(len) = len {
                     write!(f, "-{len}B")?;
-                }
-                if let Some(off) = len {
-                    write!(f, "-{off}B")?;
                 }
             },
             DataToken::Dgram { id } => write!(f, "D{id:?}")?,
@@ -1028,6 +1028,25 @@ impl std::fmt::Display for MPPath {
     }
 }
 
+/// Used in tests.
+impl Default for MPPath {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            dcid_len: 20,
+            next_pn: 0,
+            max_datagram_size: 1500,
+            cwnd: 0,
+            cwnd_av: 0,
+            rtt: Duration::ZERO,
+            rttvar: Duration::ZERO,
+            pto_count: 0,
+            data_queue: Default::default(),
+            control_queue: Default::default(),
+        }
+    }
+}
+
 impl MPPath {
     fn new(id: usize, path: &Path, dcid_len: usize, next_pn: u64) -> Self {
         Self {
@@ -1121,7 +1140,19 @@ pub struct MPStream {
 
 impl std::fmt::Display for MPStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "S[{}]{{ {}B }}", self.id, self.buffered,)
+        write!(f, "S[{}]{{ {}B }}", self.id, self.buffered)
+    }
+}
+
+impl Default for MPStream {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            buffered: 0,
+            lowest_offset: 0,
+            urgency: 127,
+            incremental: true,
+        }
     }
 }
 
