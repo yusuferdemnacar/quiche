@@ -268,7 +268,7 @@ impl From<FrameSchedulerAlgo> for SchedulerImpl {
             //     SchedulerImpl::Frame(Box::new(proxy::Proxy::default()))
             // },
             FrameSchedulerAlgo::SAECF => {
-                SchedulerImpl::Frame(Box::new(ecf::SAECF::default()))
+                SchedulerImpl::Frame(Box::new(saecf::SAECF::default()))
             },
             // FrameSchedulerAlgo::PrioStream => {
             //     SchedulerImpl::Frame(Box::new(priostream::PrioStream::default()))
@@ -287,7 +287,7 @@ impl From<SimulatedPacketSchedulerAlgo> for SchedulerImpl {
                 Box::new(roundrobin::RoundRobin::default()),
             ),
             SimulatedPacketSchedulerAlgo::SAECF => {
-                SchedulerImpl::SimPacket(Box::new(ecf::SAECF::default()))
+                SchedulerImpl::SimPacket(Box::new(saecf::SAECF::default()))
             },
         }
     }
@@ -298,7 +298,7 @@ impl From<SimulatedPacketSchedulerAlgo> for SchedulerImpl {
 // mod dgram;
 mod minrtt;
 // mod redundant;
-mod ecf;
+mod saecf;
 mod fixedpath;
 // mod preferpath;
 mod priostream;
@@ -1135,6 +1135,7 @@ pub struct MPStream {
     buffered: u64,
     lowest_offset: u64,
     urgency: u8,
+    #[allow(dead_code)]
     incremental: bool,
 }
 
