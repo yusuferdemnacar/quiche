@@ -5787,14 +5787,28 @@ impl Connection {
                             None => match self.streams.peek_flushable() {
                                 Some(v) => v,
                                 // No stream is flushable
-                                None => continue,
+                                None => {
+                                    trace!("[pid={send_pid}] No stream is flushable");
+                                    continue
+                                }
                             },
                         };
 
                         let stream = match self.streams.get_mut(stream_id) {
                             Some(v) if !v.send.is_stopped() => v,
+                            None if sid.is_none() =>  {
+                                // The stream picked by peek_flushable() does not exist anymore, requeue token to pick the next stream
+                                trace!("[pid={send_pid}] flushable stream {stream_id} doesn't exist");
+                                self.streams.remove_flushable();
+                                stream_queue.push_front(token);
+                                continue;
+                            }
+                            None => {
+                                error!("[pid={send_pid}] stream {stream_id} doesn't exist");
+                                continue;
+                            }
                             _ => {
-                                // Drop the token: stream can't be sent
+                                error!("[pid={send_pid}] stream {stream_id} is stopped");
                                 continue;
                             },
                         };
