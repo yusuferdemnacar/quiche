@@ -35,7 +35,7 @@ impl super::FrameScheduler for SAECF {
         // All streams with data to send
         let mut streams = self.streams(state);
 
-        // let mut it = -1;
+        let mut epoch = 0;
         while !streams.is_empty() {
             // it += 1;
             // trace!(
@@ -63,6 +63,7 @@ impl super::FrameScheduler for SAECF {
                     sid: Some(stream_id),
                     len: None,
                     off: None,
+                    epoch,
                 };
 
                 state.push_token_and_adjust_state(pid, token)?;
@@ -85,6 +86,8 @@ impl super::FrameScheduler for SAECF {
                 {
                     ps_pid = self.ps_pid(state, pf_pid);
                 }
+
+                epoch += 1;
             } else {
                 break;
             }
@@ -214,7 +217,7 @@ impl SAECF {
 
 impl SimulatedPacketScheduler for SAECF {
     fn next_path(
-        &mut self, state: &mut MPConnState,
+        &mut self, state: &mut MPConnState, epoch: usize,
     ) -> crate::Result<(usize, DataToken)> {
         // The fastest path by RTT
         let pf_pid = self.pf_pid(state)?;
@@ -252,6 +255,7 @@ impl SimulatedPacketScheduler for SAECF {
                     sid: Some(stream_id),
                     len: None,
                     off: None,
+                    epoch,
                 };
 
                 Ok((pid, token))
@@ -308,7 +312,7 @@ mod tests {
         let mut scheduler = SAECF::default();
         let mut state = two_paths_state();
 
-        let (pid, token) = scheduler.next_path(&mut state).unwrap();
+        let (pid, token) = scheduler.next_path(&mut state, 0).unwrap();
 
         assert_eq!(pid, 1);
         if let DataToken::Stream { .. } = token {
@@ -364,7 +368,7 @@ mod tests {
         state.streams.insert(s0.id, s0);
 
         // Expected: wait for pf
-        let result = scheduler.next_path(&mut state);
+        let result = scheduler.next_path(&mut state, 0);
         assert!(result.is_err());
         assert!(scheduler.waiting.contains(&0));
     }
@@ -400,7 +404,7 @@ mod tests {
         state.streams.insert(s0.id, s0);
 
         // Expected: use ps
-        let (pid, _) = scheduler.next_path(&mut state).unwrap();
+        let (pid, _) = scheduler.next_path(&mut state, 0).unwrap();
         assert_eq!(pid, 0);
     }
 
@@ -435,7 +439,7 @@ mod tests {
         state.streams.insert(s0.id, s0);
 
         // Expected: use ps
-        let (pid, _) = scheduler.next_path(&mut state).unwrap();
+        let (pid, _) = scheduler.next_path(&mut state, 0).unwrap();
         assert_eq!(pid, 0);
     }
 }

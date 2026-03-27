@@ -422,7 +422,9 @@ impl Recovery {
         self.sent[epoch].push_back(pkt);
 
         self.bytes_sent += sent_bytes;
-        trace!("{} {:?}", trace_id, self);
+
+        // This creates very large output, showing the current state of this path
+        // trace!("{} {:?}", trace_id, self);
     }
 
     fn on_packet_sent_cc(&mut self, sent_bytes: usize, now: Instant) {

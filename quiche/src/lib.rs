@@ -384,6 +384,7 @@ extern crate log;
 
 use flowcontrol::AutotuneStrategy;
 use flowcontrol::FlowControlConfig;
+use itertools::Itertools;
 use scheduler::DataToken;
 #[cfg(feature = "qlog")]
 use qlog::events::connectivity::TransportOwner;
@@ -4983,22 +4984,162 @@ impl Connection {
     }
 
     /// Returns a collection of a 3-tuple containing a path id with corresponding local and peer
-    /// addresses
+    /// addresses. Outdated function.
     pub fn get_all_usable_paths(&self) -> VecDeque<(usize, SocketAddr, SocketAddr)> {
         //self.paths.iter().filter(|(_, p)| p.usable()).map(|(pid, path)| (pid, path.local_addr(), path.peer_addr())).collect()
         self.paths.iter().map(|(pid, path)| (pid, path.local_addr(), path.peer_addr())).collect()
     }
 
+    /// Execute a frame-based scheduling round.
+    pub fn run_frame_schedulers(&mut self, schedulers: &mut [scheduler::SchedulerImpl]) -> Result<()> {
+        if self.is_draining() {
+            return Ok(())
+        }
+
+        scheduler::process_lost_frames(self, packet::Epoch::Application);
+
+        let mut state = scheduler::MPConnState::new(self);
+
+        let initial_state_str = if log_enabled!(log::Level::Trace) {
+            Some(state.to_string())
+        } else {
+            None
+        };
+
+        let mut i = 0;
+        for scheduler in schedulers {
+            match scheduler {
+                scheduler::SchedulerImpl::Packet(_) => panic!("use with frame schedulers only"),
+                scheduler::SchedulerImpl::Frame(ref mut scheduler) => {
+                    match scheduler.schedule(&mut state) {
+                        Err(e) if e != Error::Done => return Err(e),
+                        _ => (),
+                    }
+                }
+                scheduler::SchedulerImpl::SimPacket(ref mut scheduler) => {
+                    for epoch in 0..usize::MAX {
+                        let (pid, token) = match scheduler.next_path(&mut state, epoch) {
+                            Ok(v) => v,
+                            Err(Error::Done) => break, // done scheduling
+                            Err(e) => return Err(e),
+                        };
+                        state.push_token_and_adjust_state(pid, token)?;
+                    }
+                },
+            }
+
+            if log_enabled!(log::Level::Trace) {
+                trace!("[Scheduler {i}] {} => {}", initial_state_str.as_ref().unwrap(), state);
+            }
+            i += 1;
+        }
+
+
+        for (pid, path) in state.paths {
+            let (data_queue, control_queue) = path.queues();
+            let p = self.paths.get_mut(pid).unwrap();
+            p.stream_sched_buf = Some(data_queue);
+            p.frame_sched_buf = Some(control_queue);
+        }
+
+        // TODO: warn if datagram queue is long but no datagram token are scheduled
+
+        // TODO: Actually check that all control frames were assigned to some path (and not dropped)
+        if !state.common_control_frames.is_empty() {
+            error!("Scheduler did not assign all control frames: {:?}", state.common_control_frames);
+        }
+
+        Ok(())
+    }
+
+    /// Return the next path to send on when using a frame scheduler.
+    pub fn frame_scheduler_send_path_id(&self) -> Result<(usize, SocketAddr, SocketAddr)> {
+        let (pid, path) = self.paths.get_active_with_pid().ok_or(Error::InvalidState)?;
+        match self.write_pkt_type(pid) {
+            Ok(Type::Short) => (),
+            Err(Error::Done) => (),
+            v => {
+                trace!("send_path_id: {pid}, in handshake: {v:?}");
+                return Ok((pid, path.local_addr(), path.peer_addr()));
+            }
+        }
+
+        let probing_pid = self
+                .paths
+                .iter()
+                .filter(|(_, p)| p.active_dcid_seq.is_some())
+                .filter(|(_, p)| p.probing_required())
+                // .map(|(pid, _)| pid)
+                .next();
+        if let Some((pid, path)) = probing_pid {
+            trace!("send_path_id: {pid}, probing");
+            return Ok((pid, path.local_addr(), path.peer_addr()));
+        }
+
+        // Return the path that has the data token with the lowest send_epoch queued
+        let send_epoch_pid = self.paths
+            .iter()
+            .filter_map(|(pid, p)|
+                p.stream_sched_buf.as_ref().and_then(|q| q.front().map(|t| 3)).map(|send_epoch| (pid, p, send_epoch))
+            )
+            .sorted_by_key(|(_, _, send_epoch)| *send_epoch)
+            .next();
+        if let Some((pid, path, _)) = send_epoch_pid {
+            trace!("send_path_id: {pid}, lowest send_epoch");
+            return Ok((pid, path.local_addr(), path.peer_addr()));
+        }
+
+        // Return the path that has control frames queued
+        let control_frames = self.paths
+            .iter()
+            .filter(|(_, p)| {
+                let control_frames = p.frame_sched_buf.as_ref().map(|q| !q.is_empty());
+                if let Some(control_frames) = control_frames {
+                    control_frames
+                } else {
+                    false
+                }
+            })
+            .next();
+        if let Some((pid, path)) = control_frames {
+            trace!("send_path_id: {pid}, control frames queued");
+            return Ok((pid, path.local_addr(), path.peer_addr()));
+        }
+
+        trace!("send_path_id: Done");
+        Err(Error::Done)
+    }
+
 
     /// Send function to use when using a Multipath frame scheduler.
-    pub fn send_scheduled_frames(&mut self, out: &mut [u8], send_pid: usize) -> Result<(usize, SendInfo)> {
+    pub fn frame_scheduler_send(&mut self, out: &mut [u8], send_pid: usize) -> Result<(usize, SendInfo)> {
         let pkt_type = self.write_pkt_type(send_pid);
-        // trace!("send_scheduled_frames({send_pid}): pkt_type={pkt_type:?}");
+
+        let (local_addr, peer_addr, probing_required) = {
+            let path = self.paths.get(send_pid)?;
+            (Some(path.local_addr()), Some(path.peer_addr()), path.probing_required())
+        };
         match pkt_type {
-            Ok(Type::Short) => self.get_packet_for_path(out, send_pid, false, time::Instant::now()).map(|(_, n, i)| (n, i)),
+            Ok(Type::Short) => {
+                if probing_required {
+                    self.send_on_path(out, local_addr, peer_addr)
+                } else {
+                    match self.get_packet_for_path(out, send_pid, false, time::Instant::now()) {
+                        Ok((_, n, i)) => Ok((n, i)),
+                        Err(Error::Done) => {
+                            // No more packets can be generated on this path. Reset buffers to
+                            // make frame_scheduler_send_path_id not pick this path anymore.
+                            let path = self.paths.get_mut(send_pid)?;
+                            path.stream_sched_buf = None;
+                            path.frame_sched_buf = None;
+                            Err(Error::Done)
+                        },
+                        Err(e) => Err(e),
+                    }
+                }
+            }
             Ok(_) => {
-                let path = self.paths.get(send_pid)?;
-                self.send_on_path(out, Some(path.local_addr()), Some(path.peer_addr()))
+                self.send_on_path(out, local_addr, peer_addr)
             },
             Err(e) => Err(e)
         }
@@ -5193,6 +5334,9 @@ impl Connection {
         let mut challenge_data: Option<[u8; 8]> = None;
 
         if pkt_type != packet::Type::Short {
+            // TODO: remove this branch
+            error!("non-short packet {pkt_type:?} in get_packet_short_path");
+
             //ACK frames
             if !multiple_application_data_pkt_num_spaces
                 && pkt_space.recv_pkt_need_ack.len() > 0
@@ -5566,7 +5710,7 @@ impl Connection {
             let send_data = !is_closing && path.active();
 
             while let Some(token) = stream_queue.pop_front() {
-                trace!("[pid={send_pid}] token={token:?}, {} tokens queued, packet left={left}B", stream_queue.len());
+                trace!("[pid={send_pid}] token={token:?}, {} more tokens queued, packet left={left}B", stream_queue.len());
                 if left == 0 {
                     // Couldn't process this token -> push it back for the next packet.
                     stream_queue.push_front(token);
@@ -5631,7 +5775,7 @@ impl Connection {
                     },
 
                     //TODO: add !dgram_emitted?
-                    DataToken::Stream { sid, len: len_to_write, off } if send_data && (consider_standby_paths || !path.is_standby()) => {
+                    DataToken::Stream { sid, len: len_to_write, off , epoch } if send_data && (consider_standby_paths || !path.is_standby()) => {
                         if matches!(len_to_write, Some(0)) {
                             // Drop the token
                             continue;
@@ -5697,13 +5841,20 @@ impl Connection {
                         // Don't requeue if len_to_write is None
                         if let Some(len_to_write) = len_to_write {
                             if len < len_to_write {
-                                let token = DataToken::Stream{
-                                    sid,
-                                    len: Some(len_to_write - len),
-                                    off: off.map(|off| off + len as u64),
-                                };
-                                // trace!("[pid={send_pid}] Push back Stream {token:?}, consumed {len} B");
-                                stream_queue.push_front(token);
+                                if len > 0 {
+                                    // if len == 0, we have probably hit a flow control limit. This is due to
+                                    // bad scheduling but we want to prevent an infinite loop -> Don't requeue.
+                                    trace!("[pid={send_pid}] Consumed {len}B, don't requeue {token:?}");
+                                } else {
+                                    let token = DataToken::Stream {
+                                        sid,
+                                        len: Some(len_to_write - len),
+                                        off: off.map(|off| off + len as u64),
+                                        epoch,
+                                    };
+                                    trace!("[pid={send_pid}] Consumed {len}B, requeue {token:?}");
+                                    stream_queue.push_front(token);
+                                }
                             }
                         }
 
@@ -9793,107 +9944,6 @@ impl Connection {
     #[inline]
     fn owd_local_ts(&self) -> u64 {
         self.created_at.elapsed().as_micros() as u64
-    }
-
-    // Call the multipath packet scheduler. Returns `None` if a frame-based scheduler is in use.
-    // pub fn get_best_path(&mut self) -> Option<(SocketAddr, SocketAddr, SendInstructions)> {
-    //     todo!(); // Use scheduler pased in as argument
-        // let scheduler = self.schedulers.first()?;
-        // if let scheduler::SchedulerFn::Packet(sched_fn) = scheduler.sched_fn {
-        //     (*sched_fn)(self)
-        // } else {
-        //     None
-        // }
-
-    // Call the multipath frame scheduler. Returns `Ok(())` if a packet-based scheduler is in use.
-    // pub fn derive_scheduling_decision(&mut self) -> Result<()> {
-    //     for i in 00..self.schedulers.len() {
-    //         if let scheduler::SchedulerFn::Frame(sched_fn) = &self.schedulers[i].sched_fn {
-    //             let _res = (*sched_fn)(self, time::Instant::now())?;
-
-    //             if log_enabled!(log::Level::Trace) {
-    //                 let mut log = String::with_capacity(100);
-    //                 log.push_str(&format!("[Scheduler {i}] "));
-    //                 for (pid, p) in self.paths.iter() {
-    //                     log.push_str(&format!("P{pid}{{ cwnd={}/{}, pto={}, rtt={}/{} ms, control: ",
-    //                         p.recovery.cwnd_available(), p.recovery.cwnd(), p.recovery.pto_count,
-    //                         p.recovery.rtt().as_millis(), p.recovery.rttvar().as_millis()));
-    //                     match &p.frame_sched_buf {
-    //                         Some(v) => log.push_str(&format!("{v:?}")),
-    //                         None => log.push_str("None"),
-    //                     };
-    //                     log.push_str(&format!("; data: "));
-    //                     match &p.stream_sched_buf {
-    //                         Some(v) => log.push_str(&format!("{v:?}")),
-    //                         None => log.push_str("None"),
-    //                     };
-    //                     log.push_str("} ");
-    //                 }
-    //                 trace!("{log}");
-    //             }
-    //         } else {
-    //             return Ok(());
-    //         }
-    //     }
-    //     Ok(())
-    // }
-
-
-    /// Execute a frame-based scheduling round
-    pub fn run_frame_schedulers(&mut self, schedulers: &mut [scheduler::SchedulerImpl]) -> Result<()> {
-        scheduler::process_lost_frames(self, packet::Epoch::Application);
-
-        let mut state = scheduler::MPConnState::new(self);
-
-        let initial_state_str = if log_enabled!(log::Level::Trace) {
-            Some(state.to_string())
-        } else {
-            None 
-        };
-
-        let mut i = 0;
-        for scheduler in schedulers {
-            match scheduler {
-                scheduler::SchedulerImpl::Packet(_) => panic!("use with frame schedulers only"),
-                scheduler::SchedulerImpl::Frame(ref mut scheduler) => {
-                    match scheduler.schedule(&mut state) {
-                        // Ok(_) => (),
-                        // Err(Error::Done) => (), // done scheduling
-                        Err(e) if e != Error::Done => return Err(e),
-                        _ => (),
-                    }
-                }
-                scheduler::SchedulerImpl::SimPacket(ref mut scheduler) => {
-                    loop {
-                        let (pid, token) = match scheduler.next_path(&mut state) {
-                            Ok(v) => v,
-                            Err(Error::Done) => break, // done scheduling
-                            Err(e) => return Err(e),
-                        };
-                        state.push_token_and_adjust_state(pid, token)?;
-                    }
-                },
-            }
-
-            if log_enabled!(log::Level::Trace) {
-                trace!("[Scheduler {i}] {} => {}", initial_state_str.as_ref().unwrap(), state);
-            }
-            i += 1;
-        }
-
-
-        for (pid, path) in state.paths {
-            let (data_queue, control_queue) = path.queues();
-            let p = self.paths.get_mut(pid).unwrap();
-            p.stream_sched_buf = Some(data_queue);
-            p.frame_sched_buf = Some(control_queue);
-        }
-
-        // TODO: warn if datagram queue is long but no datagram token are scheduled
-
-        // TODO: check that all control frames were assigned
-
-        Ok(())
     }
 }
 

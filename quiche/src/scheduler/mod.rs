@@ -1,5 +1,7 @@
 //! # Multipath Schedulers
 //!
+use itertools::Itertools;
+
 use crate::frame;
 use crate::frame::Frame;
 use crate::packet;
@@ -58,7 +60,7 @@ pub trait FrameScheduler: Debug {
 pub trait SimulatedPacketScheduler: Debug {
     /// Derive the scheduling decision.
     fn next_path(
-        &mut self, state: &mut MPConnState,
+        &mut self, state: &mut MPConnState, epoch: usize,
     ) -> Result<(usize, DataToken)>;
 }
 
@@ -99,7 +101,7 @@ impl std::fmt::Display for PacketSchedulerAlgo {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum FrameSchedulerAlgo {
     /// MinRTT frame scheduler
-    // MinRTT,
+    MinRTT,
     /// RoundRobin frame scheduler
     RoundRobin,
     // /// PreferPath frame scheduler
@@ -119,8 +121,8 @@ impl std::str::FromStr for FrameSchedulerAlgo {
     fn from_str(name: &str) -> std::result::Result<Self, Self::Err> {
         use FrameSchedulerAlgo::*;
         match name.to_lowercase().as_str() {
-            // "minrtt" => Ok(MinRTT),
-            // "min-rtt" => Ok(MinRTT),
+            "minrtt" => Ok(MinRTT),
+            "min-rtt" => Ok(MinRTT),
             "roundrobin" => Ok(RoundRobin),
             "round-robin" => Ok(RoundRobin),
             // "preferpath" => Ok(PreferPath),
@@ -139,7 +141,7 @@ impl std::fmt::Display for FrameSchedulerAlgo {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         use FrameSchedulerAlgo::*;
         match self {
-            // MinRTT => write!(f, "MinRTT"),
+            MinRTT => write!(f, "MinRTT"),
             RoundRobin => write!(f, "RoundRobin"),
             // PreferPath => write!(f, "PreferPath"),
             // Proxy => write!(f, "Proxy"),
@@ -259,9 +261,9 @@ impl From<PacketSchedulerAlgo> for SchedulerImpl {
 impl From<FrameSchedulerAlgo> for SchedulerImpl {
     fn from(algo: FrameSchedulerAlgo) -> Self {
         match algo {
-            // FrameSchedulerAlgo::MinRTT => {
-            //     // SchedulerImpl::Frame(Box::new(minrtt::MinRTT::default()))
-            // },
+            FrameSchedulerAlgo::MinRTT => {
+                SchedulerImpl::Frame(Box::new(minrtt::MinRTT::default()))
+            },
             FrameSchedulerAlgo::RoundRobin => {
                 SchedulerImpl::Frame(Box::new(roundrobin::RoundRobin::default()))
             },
@@ -778,8 +780,6 @@ fn get_common_control_frames(
         }
     }
 
-    //CONNECTION_CLOSE; last frame to be generated does not need a check if it has been
-    //generated before
     if path_active || n_paths == 1 {
         if let Some(conn_err) = conn.local_error().as_ref() {
             if conn_err.is_app {
@@ -820,6 +820,10 @@ pub enum DataToken {
 
         /// If None, the lowest unsent offset will be picked.
         off: Option<u64>,
+
+        /// Determines send order across paths. The path that has the token with the lowest send_epoch
+        /// queued next are processed first. The order among paths with the same next send_epoch is undefined.
+        epoch: usize,
     },
 
     ///
@@ -832,7 +836,12 @@ pub enum DataToken {
 impl std::fmt::Display for DataToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            DataToken::Stream { sid, len, off } => {
+            DataToken::Stream {
+                sid,
+                len,
+                off,
+                epoch,
+            } => {
                 write!(f, "S")?;
                 match sid {
                     Some(sid) => write!(f, "{sid}"),
@@ -844,6 +853,7 @@ impl std::fmt::Display for DataToken {
                 if let Some(len) = len {
                     write!(f, "-{len}B")?;
                 }
+                write!(f, "#{epoch}")?;
             },
             DataToken::Dgram { id } => write!(f, "D{id:?}")?,
         };
@@ -963,6 +973,14 @@ impl MPConnState {
             .map(|(sid, _)| *sid)
     }
 
+    /// Get the streams in priority order.
+    pub fn stream_prio_iter(&self) -> impl Iterator<Item = u64> + use<'_> {
+        self.streams
+            .iter()
+            .sorted_by_key(|(_, s)| s.urgency)
+            .map(|(sid, _)| *sid)
+    }
+
     /// Add a data token and simulate the cwnd and stream size changes.
     pub fn push_token_and_adjust_state(
         &mut self, pid: usize, token: DataToken,
@@ -977,11 +995,18 @@ impl MPConnState {
                 let stream = self.streams.get_mut(&sid).ok_or(Error::InvalidState)?;
                 let path  = self.paths.get_mut(&pid).ok_or(Error::InvalidState)?;
                 
-                let cwnd_prev = path.cwnd_av;
-                let buffered_prev = stream.buffered;
+                // let cwnd_prev = path.cwnd_av;
+                // let buffered_prev = stream.buffered;
+
+                // We set cwnd_av to two packets
+                // if path.pto_count > 0 && path.data_queue.len() >= path.loss_probes {
+                //     trace!("[Scheduler] Prevent queueing token due to PTO");
+                //     return Err(Error::InvalidState);
+                // }
+
                 path.update_state_stream_token(stream, len)?;
-                trace!("[Scheduler] Updated cwnd {cwnd_prev}->{}, buffered {buffered_prev}->{}, len={len:?}, max_dgram_size={}",
-                    path.cwnd_av, stream.buffered, path.max_datagram_size);
+                // trace!("[Scheduler] Updated cwnd {cwnd_prev}->{}, buffered {buffered_prev}->{}, len={len:?}, max_dgram_size={}",
+                //     path.cwnd_av, stream.buffered, path.max_datagram_size);
             },
             DataToken::Dgram { .. } => todo!("need to know max MTU size and assume that this is sent or read size of dgrams into MPConnState"),
         };
@@ -990,6 +1015,21 @@ impl MPConnState {
         path.data_queue.push_back(token);
 
         Ok(())
+    }
+
+    /// Checks if all control frames don't count as in-flight (and against the cwnd)
+    /// if they are the only frames of the packet.
+    pub fn control_frames_zero_size(&self) -> bool {
+        self.common_control_frames
+            .iter()
+            .find(|frame| match frame {
+                Frame::ACK { .. }
+                | Frame::ACKMP { .. }
+                | Frame::ConnectionClose { .. }
+                | Frame::ApplicationClose { .. } => false,
+                _ => true,
+            })
+            .is_none()
     }
 }
 
@@ -1006,6 +1046,7 @@ pub struct MPPath {
     rtt: Duration,
     rttvar: Duration,
     pto_count: u32,
+    loss_probes: usize,
 
     data_queue: VecDeque<DataToken>,
     control_queue: VecDeque<Frame>,
@@ -1017,12 +1058,13 @@ impl std::fmt::Display for MPPath {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "P[{}]{{ cwnd {}/{} rtt_ms={} pto={}",
+            "P[{}]{{ cwnd {}/{} rtt_ms={} pto={}-{}",
             self.id,
             self.cwnd_av,
             self.cwnd,
             self.rtt.as_millis(),
             self.pto_count,
+            self.loss_probes,
         )?;
         write!(f, " [")?;
         for token in &self.data_queue {
@@ -1049,6 +1091,7 @@ impl Default for MPPath {
             rtt: Duration::ZERO,
             rttvar: Duration::ZERO,
             pto_count: 0,
+            loss_probes: 0,
             data_queue: Default::default(),
             control_queue: Default::default(),
         }
@@ -1057,16 +1100,25 @@ impl Default for MPPath {
 
 impl MPPath {
     fn new(id: usize, path: &Path, dcid_len: usize, next_pn: u64) -> Self {
+        let max_datagram_size = path.recovery.max_datagram_size();
+        let loss_probes = path.recovery.loss_probes[Epoch::Application];
+        let cwnd_av = if loss_probes > 0 {
+            // Not accurate but tries to emulate space for two packets
+            2 * max_datagram_size - 50
+        } else {
+            path.recovery.cwnd_available()
+        };
         Self {
             id,
             dcid_len,
             next_pn,
-            max_datagram_size: path.recovery.max_datagram_size(),
+            max_datagram_size,
             cwnd: path.recovery.cwnd(),
-            cwnd_av: path.recovery.cwnd_available(),
+            cwnd_av,
             rtt: path.recovery.rtt(),
             rttvar: path.recovery.rttvar(),
             pto_count: path.recovery.pto_count,
+            loss_probes,
             data_queue: Default::default(),
             control_queue: Default::default(),
             // send_control_frames: false,
@@ -1079,7 +1131,7 @@ impl MPPath {
         (self.data_queue, self.control_queue)
     }
 
-    /// TODO: only works if stream_id is specified
+    /// TODO: take stream flow control limit into account
     fn update_state_stream_token(
         &mut self, stream: &mut MPStream, len: Option<usize>,
     ) -> Result<()> {

@@ -30,6 +30,7 @@ impl super::FrameScheduler for ECF {
         // All streams with data to send
         let mut streams = self.streams(state);
 
+        let mut epoch = 0;
         while !streams.is_empty() {
             let pf = state.paths.get(&pf_pid).unwrap();
             let ps = ps_pid.map(|pid| state.paths.get(&pid).unwrap());
@@ -42,6 +43,7 @@ impl super::FrameScheduler for ECF {
                     sid: Some(stream_id),
                     len: None,
                     off: None,
+                    epoch,
                 };
 
                 state.push_token_and_adjust_state(pid, token)?;
@@ -67,6 +69,8 @@ impl super::FrameScheduler for ECF {
             } else {
                 break;
             }
+
+            epoch += 1;
         }
 
         Ok(())
@@ -75,7 +79,7 @@ impl super::FrameScheduler for ECF {
 
 impl SimulatedPacketScheduler for ECF {
     fn next_path(
-        &mut self, state: &mut MPConnState,
+        &mut self, state: &mut MPConnState, epoch: usize,
     ) -> crate::Result<(usize, DataToken)> {
         // The fastest path by RTT
         let pf_pid = self.pf_pid(state)?;
@@ -104,6 +108,7 @@ impl SimulatedPacketScheduler for ECF {
                     sid: Some(stream_id),
                     len: None,
                     off: None,
+                    epoch,
                 };
 
                 Ok((pid, token))
@@ -242,7 +247,7 @@ mod tests {
         let mut scheduler = ECF::default();
         let mut state = two_paths_state();
 
-        let (pid, token) = scheduler.next_path(&mut state).unwrap();
+        let (pid, token) = scheduler.next_path(&mut state, 0).unwrap();
 
         assert_eq!(pid, 1);
         if let DataToken::Stream { .. } = token {
@@ -298,7 +303,7 @@ mod tests {
         state.streams.insert(s0.id, s0);
 
         // Expected: wait for pf
-        let result = scheduler.next_path(&mut state);
+        let result = scheduler.next_path(&mut state, 0);
         assert!(result.is_err());
         assert!(scheduler.waiting);
     }
