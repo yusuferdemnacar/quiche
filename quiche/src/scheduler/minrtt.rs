@@ -154,6 +154,9 @@ impl super::FrameScheduler for MinRTT {
 
         let mut epoch = 0;
         for (_, path) in ordered_paths.iter_mut() {
+            if path.cwnd_av == 0 {
+                continue;
+            }
             // TODO: reenable datagram support
 
             // Send as much data as possible from the highest-priority streams
