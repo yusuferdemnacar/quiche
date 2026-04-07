@@ -1,172 +1,394 @@
-use std::{
-    collections::VecDeque,
-    net::SocketAddr,
-    time::{self, Duration},
-};
+use std::collections::VecDeque;
 
-use crate::{
-    frame::{self, Frame},
-    packet::{self, Epoch},
-    path::{Path, StreamData},
-    Connection, SendInstructions,
-};
+use crate::scheduler::{DataToken, MPStreamRange};
 
-use super::{
-    ControlFrameConstructor, FrameScheduler, PacketScheduler, SchedulingDecisions,
-};
+use super::FrameScheduler;
 
 ///
-#[derive(Debug, Default)]
-pub struct DupScheduler {}
+#[derive(Debug)]
+pub struct Redundant {
+    // (pid where frame has been sent on, stream id, stream range)
+    send_redundantly: VecDeque<(usize, u64, MPStreamRange)>,
+    // Sum of data in needs_redundancy
+}
 
-impl FrameScheduler for DupScheduler {
-    fn derive_scheduling_decision(
-        &mut self, conn: &mut Connection, _now: time::Instant,
-    ) -> crate::Result<()> {
-        let mut ordered_paths: Vec<(usize, usize, Duration)> = conn
+impl Default for Redundant {
+    fn default() -> Self {
+        Self {
+            send_redundantly: VecDeque::with_capacity(10),
+        }
+    }
+}
+
+/// Schedules streams in priority-order and takes care to send the same data on each path.
+impl FrameScheduler for Redundant {
+    fn schedule(&mut self, state: &mut super::MPConnState) -> crate::Result<()> {
+        let stream_ids: Vec<_> = state.stream_prio_iter().map(|s| s.id).collect();
+        let mut path_ids: Vec<_> = state
             .paths
             .iter()
-            .map(|p| (p.0, p.1.recovery.cwnd_available(), p.1.recovery.rtt()))
+            .filter(|(_, p)| p.cwnd_av > 0)
+            .map(|(pid, _)| *pid)
             .collect();
-        ordered_paths.sort_by(|p1, p2| p1.2.partial_cmp(&p2.2).unwrap());
-        //ordered_paths.reverse(); //leave best path at the back
 
-        let mut cf_generator = ControlFrameConstructor::new(conn);
-
-        let (pid, mut cwnd, _) = match ordered_paths.pop() {
-            Some(v) => v,
-            None => return Err(crate::Error::Done),
-        };
-        let pkt_type = conn.write_pkt_type(pid)?;
-        let epoch = pkt_type.to_epoch()?;
-
-        if pkt_type != packet::Type::Short {
-            return Ok(());
+        // Schedule the control frames on all paths
+        for (_, p) in state.paths.iter_mut() {
+            p.control_queue
+                .extend(state.common_control_frames.iter().cloned());
         }
+        state.common_control_frames.drain(..);
 
-        super::process_lost_frames(conn, epoch);
+        for pid in path_ids.iter() {
+            let mut result = Ok(());
+            self.send_redundantly.retain(|(send_pid, sid, range)| {
+                // This frame has already been sent on this path. Skip fs but keep.
+                if send_pid == pid {
+                    return true;
+                }
 
-        let is_closing = conn.local_error().is_some();
-        let path = conn
-            .paths
-            .get_mut(pid)
-            .expect("failed to get mutable path reference");
-        let path_active = path.active();
+                // Can send no more data on this path. Skip but keep.
+                if state.paths.get(pid).unwrap().cwnd_av == 0 {
+                    return true;
+                }
 
-        let mut frame_sched_buf: VecDeque<Frame> = VecDeque::new();
-        let mut stream_sched_buf: VecDeque<StreamData> = VecDeque::new();
+                let token = DataToken::Stream {
+                    sid: Some(*sid),
+                    len: Some(range.len),
+                    off: Some(range.off),
+                    epoch: 0,
+                };
 
-        while let Some(frame) =
-            cf_generator.get_next_control_frame(conn, pid, pkt_type, epoch)
-        {
-            let frame_size = frame.wire_len();
-            if cwnd > frame_size {
-                cwnd -= frame_size;
-                frame_sched_buf.push_back(frame);
-            } else {
-                break;
+                // trace!("Schedule {token:?} on {pid} from needs_redundancy");
+
+                if let Err(e) = state.push_token_and_adjust_state(*pid, token) {
+                    result = Err(e);
+                    error!("Redundant: {e:?}");
+                    true
+                } else {
+                    false
+                }
+            });
+            if result.is_err() {
+                return result;
             }
         }
 
-        let crypto_space = conn.pkt_num_spaces.crypto.get_mut(epoch);
-        if crypto_space.crypto_stream.is_flushable() && path_active && !is_closing
-        {
-            let len = frame::MAX_CRYPTO_OVERHEAD; //TODO: change to something that makes sense
-            let frame = StreamData::Crypto { len };
-            stream_sched_buf.push_back(frame);
-        }
+        for sid in stream_ids {
+            let stream = state.streams.get(&sid).unwrap();
+            let mut result = Ok(());
+            for range in stream.ranges() {
+                path_ids.retain(|pid| {
+                    if state.paths.get(pid).unwrap().cwnd_av == 0 {
+                        return false;
+                    }
 
-        //Push DGRAM Frames
-        let max_dgram_len = conn.dgram_max_writable_len();
-        let dgrams_to_emit = max_dgram_len.is_some();
-        let stream_to_emit = conn.streams.has_flushable();
+                    let token = DataToken::Stream {
+                        sid: Some(sid),
+                        len: Some(range.len),
+                        off: Some(range.off),
+                        epoch: 0,
+                    };
 
-        let do_dgram = dgrams_to_emit && (conn.emit_dgram || !stream_to_emit); //TODO: think
-                                                                               //about when to
-                                                                               //send datagrams
+                    if self.send_redundantly.capacity()
+                        == self.send_redundantly.len()
+                    {
+                        self.send_redundantly.pop_front();
+                    }
+                    if let Some((_, red_sid, red_range)) =
+                        self.send_redundantly.front()
+                    {
+                        if !(*red_sid == sid && *red_range == range) {
+                            self.send_redundantly.push_back((*pid, sid, range));
+                        }
+                    } else {
+                        self.send_redundantly.push_back((*pid, sid, range));
+                    }
 
-        if do_dgram && path_active && !is_closing {
-            let num = conn.dgram_send_queue.len();
-            let frame = StreamData::Dgram { num };
-            stream_sched_buf.push_back(frame);
-        }
+                    // trace!("Schedule {token:?} on {pid} first");
 
-        let mut stream_sizes = conn.streams.get_stream_sizes();
-
-        //Push streams
-        'outer: for (_prio, (noninc_queue, inc_queue)) in &conn.streams.flushable
-        {
-            for stream in noninc_queue {
-                let sid = stream.0;
-                let (stream_size, stream_off) = match stream_sizes.get(&sid) {
-                    Some(v) => *v,
-                    None => continue,
-                };
-
-                let send_len = std::cmp::min(cwnd, stream_size as usize);
-                if send_len == 0 {
-                    continue;
-                }
-                let token = StreamData::StreamOff {
-                    sid,
-                    off: stream_off,
-                    len: send_len,
-                };
-                stream_sizes.insert(
-                    sid,
-                    (stream_size - send_len as u64, stream_off + send_len as u64),
-                );
-                cwnd -= send_len;
-                stream_sched_buf.push_back(token);
-                //println!("scheduled to stream queue!");
-
-                if cwnd == 0 {
-                    break 'outer;
-                }
-            }
-            for stream in inc_queue {
-                let sid = *stream;
-                let stream_size = match stream_sizes.get(&sid) {
-                    Some(v) => v.0,
-                    None => continue,
-                };
-                let stream_off = match stream_sizes.get(&sid) {
-                    Some(v) => v.1,
-                    None => continue,
-                };
-
-                let send_len = std::cmp::min(cwnd, stream_size as usize);
-                if send_len == 0 {
-                    continue;
-                }
-                let token = StreamData::StreamOff {
-                    sid,
-                    off: stream_off,
-                    len: send_len,
-                };
-                stream_sizes.insert(
-                    sid,
-                    (stream_size - send_len as u64, stream_off + send_len as u64),
-                );
-                cwnd -= send_len;
-                stream_sched_buf.push_back(token);
-                //println!("scheduled to stream queue!");
-
-                if cwnd == 0 {
-                    break 'outer;
+                    if let Err(e) = state.push_token_and_adjust_state(*pid, token)
+                    {
+                        result = Err(e);
+                        error!("Redundant: {e:?}");
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if result.is_err() {
+                    return result;
                 }
             }
         }
-
-        for (pid, _, _) in ordered_paths {
-            let path = conn.paths.get_mut(pid).expect("could not get path");
-            path.frame_sched_buf = Some(frame_sched_buf.clone());
-            path.stream_sched_buf = Some(stream_sched_buf.clone());
-        }
-
-        let path = conn.paths.get_mut(pid).expect("could not get path");
-        path.frame_sched_buf = Some(frame_sched_buf);
-        path.stream_sched_buf = Some(stream_sched_buf);
         Ok(())
     }
+}
+
+#[cfg(test)]
+mod tests {
+
+    use crate::{
+        scheduler::{FrameScheduler, MPConnState, MPPath},
+        testing,
+    };
+
+    use super::*;
+
+    #[test_log::test]
+    fn redundant_schedule_on_all_paths() {
+        let mut pipe = testing::Pipe::new().unwrap();
+        assert_eq!(pipe.handshake(), Ok(()));
+
+        assert_eq!(pipe.client.stream_send(0, &[0u8; 5][..], true), Ok(5));
+
+        let mut state = MPConnState::new(&mut pipe.client);
+
+        let mut scheduler = Redundant::default();
+
+        let mut p0 = MPPath::default();
+        p0.id = 0;
+        p0.cwnd_av = 10;
+        state.paths.insert(p0.id, p0);
+
+        let mut p1 = MPPath::default();
+        p1.id = 1;
+        p1.cwnd_av = 10;
+        state.paths.insert(p1.id, p1);
+
+        scheduler.schedule(&mut state).unwrap();
+
+        let p0_tokens = &state.paths.get(&0).unwrap().data_queue;
+        trace!("Got p0_tokens: {:?}", p0_tokens);
+        assert_eq!(p0_tokens.len(), 1);
+        assert_eq!(
+            p0_tokens[0],
+            DataToken::Stream {
+                sid: Some(0),
+                len: Some(5),
+                off: Some(0),
+                epoch: 0
+            },
+            "Got token {:?}",
+            p0_tokens[0],
+        );
+
+        let p1_tokens = &state.paths.get(&1).unwrap().data_queue;
+        assert_eq!(p1_tokens.len(), 1);
+        assert_eq!(
+            p1_tokens[0],
+            DataToken::Stream {
+                sid: Some(0),
+                len: Some(5),
+                off: Some(0),
+                epoch: 0
+            }
+        );
+    }
+
+    #[test]
+    fn redundant_schedule_on_one_path_due_to_cwnd() {
+        let mut pipe = testing::Pipe::new().unwrap();
+        assert_eq!(pipe.handshake(), Ok(()));
+        assert_eq!(pipe.client.stream_send(0, &[0u8; 5][..], true), Ok(5));
+
+        let mut state = MPConnState::new(&mut pipe.client);
+        let mut scheduler = Redundant::default();
+
+        let mut p0 = MPPath::default();
+        p0.id = 0;
+        p0.cwnd_av = 0;
+        state.paths.insert(p0.id, p0);
+
+        let mut p1 = MPPath::default();
+        p1.id = 1;
+        p1.cwnd_av = 100;
+        state.paths.insert(p1.id, p1);
+
+        scheduler.schedule(&mut state).unwrap();
+
+        assert_eq!(state.paths.get(&0).unwrap().data_queue.len(), 0);
+        assert_eq!(state.paths.get(&1).unwrap().data_queue.len(), 1);
+    }
+
+    #[test_log::test]
+    fn redundant_schedule_remember_scheduling() {
+        let mut pipe = testing::Pipe::new().unwrap();
+        assert_eq!(pipe.handshake(), Ok(()));
+        assert_eq!(pipe.client.stream_send(0, &[0u8; 5][..], true), Ok(5));
+        let mut state = MPConnState::new(&mut pipe.client);
+
+        let mut scheduler = Redundant::default();
+
+        let mut p0 = MPPath::default();
+        p0.id = 0;
+        p0.cwnd_av = 0;
+        state.paths.insert(p0.id, p0);
+
+        let mut p1 = MPPath::default();
+        p1.id = 1;
+        p1.cwnd_av = 100;
+        state.paths.insert(p1.id, p1);
+
+        scheduler.schedule(&mut state).unwrap();
+
+        assert_eq!(state.paths.get(&0).unwrap().data_queue.len(), 0);
+        let p1_tokens: &VecDeque<DataToken> =
+            &state.paths.get(&1).unwrap().data_queue;
+        assert_eq!(p1_tokens.len(), 1);
+        assert_eq!(
+            p1_tokens[0],
+            DataToken::Stream {
+                sid: Some(0),
+                len: Some(5),
+                off: Some(0),
+                epoch: 0
+            }
+        );
+
+        assert_eq!(
+            scheduler.send_redundantly.len(),
+            1,
+            "{:?}",
+            scheduler.send_redundantly
+        );
+
+        // Reset state
+        let mut pipe = testing::Pipe::new().unwrap();
+        assert_eq!(pipe.handshake(), Ok(()));
+        assert_eq!(pipe.client.stream_send(0, &[0u8; 0][..], true), Ok(0)); // Create stream state
+        let mut state = MPConnState::new(&mut pipe.client);
+
+        let mut p0 = MPPath::default();
+        p0.id = 0;
+        p0.cwnd_av = 100;
+        state.paths.insert(p0.id, p0);
+
+        let mut p1 = MPPath::default();
+        p1.id = 1;
+        p1.cwnd_av = 0;
+        state.paths.insert(p1.id, p1);
+
+        scheduler.schedule(&mut state).unwrap();
+
+        assert_eq!(
+            scheduler.send_redundantly.len(),
+            0,
+            "{:?}",
+            scheduler.send_redundantly
+        );
+
+        let p0_tokens = &state.paths.get(&0).unwrap().data_queue;
+        assert_eq!(p0_tokens.len(), 1, "p0_tokens = {:?}", p0_tokens);
+        assert_eq!(
+            p0_tokens[0],
+            DataToken::Stream {
+                sid: Some(0),
+                len: Some(5),
+                off: Some(0),
+                epoch: 0
+            }
+        );
+        let p1_tokens = &state.paths.get(&1).unwrap().data_queue;
+        assert_eq!(p1_tokens.len(), 0, "p1_tokens = {:?}", p1_tokens);
+    }
+
+    // #[test]
+    // fn redundant_schedule_multiple_streams() {
+    //     let mut scheduler = Redundant::default();
+    //     let mut state = MPConnState::default();
+
+    //     let mut p0 = MPPath::default();
+    //     p0.id = 0;
+    //     p0.cwnd_av = 2000;
+    //     state.paths.insert(p0.id, p0);
+
+    //     let mut p1 = MPPath::default();
+    //     p1.id = 1;
+    //     p1.cwnd_av = 2000;
+    //     state.paths.insert(p1.id, p1);
+
+    //     let mut s0 = MPStream::default();
+    //     s0.id = 0;
+    //     s0.buffered = 1400;
+    //     s0.urgency = 0;
+    //     state.streams.insert(s0.id, s0);
+
+    //     let mut s1 = MPStream::default();
+    //     s1.id = 1;
+    //     s1.buffered = 500;
+    //     s1.urgency = 1;
+    //     state.streams.insert(s1.id, s1);
+
+    //     scheduler.schedule(&mut state).unwrap();
+
+    //     let p0_tokens = &state.paths.get(&0).unwrap().data_queue;
+    //     assert_eq!(p0_tokens.len(), 2);
+    //     match p0_tokens[0] {
+    //         DataToken::Stream { sid , .. } => assert_eq!(sid, Some(0)),
+    //         DataToken::Dgram { .. } => panic!(),
+    //     };
+    //     match p0_tokens[1] {
+    //         DataToken::Stream { sid, .. } => assert_eq!(sid, Some(1)),
+    //         DataToken::Dgram { .. } => panic!(),
+    //     };
+
+    //     let p1_tokens = &state.paths.get(&1).unwrap().data_queue;
+    //     assert_eq!(p1_tokens.len(), 2);
+    //     match p1_tokens[0] {
+    //         DataToken::Stream { sid, .. } => assert_eq!(sid, Some(0)),
+    //         DataToken::Dgram { .. } => panic!(),
+    //     };
+    //     match p1_tokens[1] {
+    //         DataToken::Stream { sid, .. } => assert_eq!(sid, Some(1)),
+    //         DataToken::Dgram { .. } => panic!(),
+    //     };
+    // }
+
+    // #[test]
+    // fn redundant_schedule_multiple_streams_limited_cwnd() {
+    //     let mut scheduler = Redundant::default();
+    //     let mut state = MPConnState::default();
+
+    //     let mut p0 = MPPath::default();
+    //     p0.id = 0;
+    //     p0.cwnd_av = 1500;
+    //     state.paths.insert(p0.id, p0);
+
+    //     let mut p1 = MPPath::default();
+    //     p1.id = 1;
+    //     p1.cwnd_av = 2000;
+    //     state.paths.insert(p1.id, p1);
+
+    //     let mut s0 = MPStream::default();
+    //     s0.id = 0;
+    //     s0.buffered = 1400;
+    //     s0.urgency = 0;
+    //     state.streams.insert(s0.id, s0);
+
+    //     let mut s1 = MPStream::default();
+    //     s1.id = 1;
+    //     s1.buffered = 500;
+    //     s1.urgency = 1;
+    //     state.streams.insert(s1.id, s1);
+
+    //     scheduler.schedule(&mut state).unwrap();
+
+    //     let p0_tokens = &state.paths.get(&0).unwrap().data_queue;
+    //     assert_eq!(p0_tokens.len(), 1);
+    //     match p0_tokens[0] {
+    //         DataToken::Stream { sid, .. } => assert_eq!(sid, Some(0)),
+    //         DataToken::Dgram { .. } => panic!(),
+    //     };
+
+    //     let p1_tokens = &state.paths.get(&1).unwrap().data_queue;
+    //     assert_eq!(p1_tokens.len(), 2);
+    //     match p0_tokens[0] {
+    //         DataToken::Stream { sid, .. } => assert_eq!(sid, Some(0)),
+    //         DataToken::Dgram { .. } => panic!(),
+    //     };
+    //     match p1_tokens[1] {
+    //         DataToken::Stream { sid, .. } => assert_eq!(sid, Some(1)),
+    //         DataToken::Dgram { .. } => panic!(),
+    //     };
+    // }
 }

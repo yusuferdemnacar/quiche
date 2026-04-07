@@ -37,6 +37,7 @@ use std::collections::VecDeque;
 
 use std::time;
 
+use itertools::Itertools;
 use smallvec::SmallVec;
 
 use crate::Error;
@@ -1216,7 +1217,7 @@ impl RecvBuf {
 #[derive(Debug, Default)]
 pub struct SendBuf {
     /// Chunks of data to be sent, ordered by offset.
-    data: VecDeque<RangeBuf>,
+    pub data: VecDeque<RangeBuf>,
 
     /// The index of the buffer that needs to be sent next.
     pos: usize,
@@ -1433,18 +1434,21 @@ impl SendBuf {
             buf.log();
 
             let buf_off = buf.off;
+            // TODO: fix subtract wiith overflow, e.g. 
+            // rangeBuf len: len - (pos - start) = 756 - (418 - 0)
+            // next_off - buf_off = 2544860 - 2545737
+
+            trace!("next_off - buf_off = {next_off} - {buf_off}");
             let buf_pos = next_off - buf_off;
             let old_buf_pos = buf.pos;
             buf.pos = buf_pos as usize;
+            buf.log();
             let buf_len = std::cmp::min(buf.len(), out_len);
             let partial =  buf_len < buf.len();
-
 
             let out_pos = (next_off - out_off) as usize;
 
             out[out_pos..out_pos + buf_len].copy_from_slice(&buf[..buf_len]);
-
-
 
             out_len -= buf_len;
 
@@ -1464,26 +1468,23 @@ impl SendBuf {
             if partial {
                 break;
             }
-
-
         }
 
         if off_beyond_stream_off {
-                let mut written_off_ranges = self.written_off_ranges.take().unwrap_or_default();
-                match written_off_ranges.get(&off) {
-                    Some(end) => {
-                        if *end < next_off {
-                            written_off_ranges.insert(off, next_off);
-                        }
-                    },
-                    None => {
+            let mut written_off_ranges = self.written_off_ranges.take().unwrap_or_default();
+            match written_off_ranges.get(&off) {
+                Some(end) => {
+                    if *end < next_off {
                         written_off_ranges.insert(off, next_off);
-                    },
-                }
+                    }
+                },
+                None => {
+                    written_off_ranges.insert(off, next_off);
+                },
+            }
 
-                self.written_off_ranges = Some(written_off_ranges);
+            self.written_off_ranges = Some(written_off_ranges);
         }
-
 
         let fin = self.fin_off == Some(next_off);
         self.emit_off = cmp::max(self.emit_off, next_off);
@@ -1507,9 +1508,9 @@ impl SendBuf {
 
         self.written_off_ranges = Some(written_off_ranges.iter().filter(|(_, e)| **e >= self.off_front()).map(|(s,e)| (*s, *e)).collect());
 
-
         Ok((out.len() - out_len, fin))
     }
+
     /// Updates the max_data limit to the given value.
     pub fn update_max_data(&mut self, max_data: u64) {
         self.max_data = cmp::max(self.max_data, max_data);

@@ -5034,20 +5034,14 @@ impl Connection {
             i += 1;
         }
 
-
-        for (pid, path) in state.paths {
-            let (data_queue, control_queue) = path.queues();
-            let p = self.paths.get_mut(pid).unwrap();
-            p.stream_sched_buf = Some(data_queue);
-            p.frame_sched_buf = Some(control_queue);
-        }
-
-        // TODO: warn if datagram queue is long but no datagram token are scheduled
-
         // TODO: Actually check that all control frames were assigned to some path (and not dropped)
+        // TODO: warn if datagram queue is long but no datagram token are scheduled
         if !state.common_control_frames.is_empty() {
             error!("Scheduler did not assign all control frames: {:?}", state.common_control_frames);
         }
+
+        state.finalize();
+
 
         Ok(())
     }
@@ -5848,17 +5842,23 @@ impl Connection {
                             b.split_at(hdr_off + hdr_len)?;
 
                         // Write stream data into the packet buffer.
-                        let (len, fin) = stream
-                            .send
-                            .emit(&mut stream_payload.as_mut()[..max_len])?;
+                        let (len, fin) = if let Some(off) = off {
+                            stream
+                                .send
+                                .emit_from_off(&mut stream_payload.as_mut()[..max_len], off)?
+                        } else {
+                            stream
+                                .send
+                                .emit(&mut stream_payload.as_mut()[..max_len])?
+                        };
 
                         // Don't requeue if len_to_write is None
                         if let Some(len_to_write) = len_to_write {
                             if len < len_to_write {
-                                if len > 0 {
+                                if len == 0 {
                                     // if len == 0, we have probably hit a flow control limit. This is due to
                                     // bad scheduling but we want to prevent an infinite loop -> Don't requeue.
-                                    trace!("[pid={send_pid}] Consumed {len}B, don't requeue {token:?}");
+                                    trace!("[pid={send_pid}] Consumed {len}B, don't requeue {token:?}, max_len={max_len}");
                                 } else {
                                     let token = DataToken::Stream {
                                         sid,

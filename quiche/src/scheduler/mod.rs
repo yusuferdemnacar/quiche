@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::net::SocketAddr;
+use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -108,6 +109,8 @@ pub enum FrameSchedulerAlgo {
     // PreferPath,
     // /// Multipath proxy frame scheduler
     // Proxy,
+    /// The Redundant scheduler duplicates streams across all paths
+    Redundant,
     /// The Earliest-Completion First scheduler
     ECF,
     /// The Stream-Aware ECF frame scheduler
@@ -128,6 +131,7 @@ impl std::str::FromStr for FrameSchedulerAlgo {
             // "preferpath" => Ok(PreferPath),
             // "prefer-path" => Ok(PreferPath),
             // "proxy" => Ok(Proxy),
+            "redundant" => Ok(Redundant),
             "ecf" => Ok(ECF),
             "saecf" => Ok(SAECF),
             "sa-ecf" => Ok(SAECF),
@@ -145,6 +149,7 @@ impl std::fmt::Display for FrameSchedulerAlgo {
             RoundRobin => write!(f, "RoundRobin"),
             // PreferPath => write!(f, "PreferPath"),
             // Proxy => write!(f, "Proxy"),
+            Redundant => write!(f, "Redundant"),
             ECF => write!(f, "ECF"),
             SAECF => write!(f, "SA-ECF"),
             // PrioStream => write!(f, "PrioStream"),
@@ -273,6 +278,9 @@ impl From<FrameSchedulerAlgo> for SchedulerImpl {
             // FrameSchedulerAlgo::Proxy => {
             //     SchedulerImpl::Frame(Box::new(proxy::Proxy::default()))
             // },
+            FrameSchedulerAlgo::Redundant => {
+                SchedulerImpl::Frame(Box::new(redundant::Redundant::default()))
+            },
             FrameSchedulerAlgo::ECF => {
                 SchedulerImpl::Frame(Box::new(ecf::ECF::default()))
             },
@@ -305,10 +313,10 @@ impl From<SimulatedPacketSchedulerAlgo> for SchedulerImpl {
 // mod bestpath;
 // mod blest;
 // mod dgram;
-mod minrtt;
-// mod redundant;
 mod ecf;
 mod fixedpath;
+mod minrtt;
+mod redundant;
 mod saecf;
 // mod preferpath;
 mod priostream;
@@ -807,7 +815,7 @@ fn get_common_control_frames(
 }
 
 /// used for scheduling stream data
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DataToken {
     ///
     Stream {
@@ -848,10 +856,13 @@ impl std::fmt::Display for DataToken {
                     None => write!(f, "n"),
                 }?;
                 if let Some(off) = off {
-                    write!(f, "+{off}B")?;
+                    write!(f, "-{off}")?;
                 }
                 if let Some(len) = len {
-                    write!(f, "-{len}B")?;
+                    write!(f, "+{len}")?;
+                }
+                if off.is_some() || len.is_some() {
+                    write!(f, "B")?;
                 }
                 write!(f, "#{epoch}")?;
             },
@@ -862,22 +873,26 @@ impl std::fmt::Display for DataToken {
 }
 
 ///
-#[derive(Debug)]
-pub struct MPConnState {
+#[derive(Default)]
+pub struct MPConnState<'a> {
     /// Map containing all active (validated and post-handshake) paths.
     pub paths: BTreeMap<usize, MPPath>,
 
     /// Map contains all opened but unifinished streams (non-fin or with unacked data).
-    pub streams: BTreeMap<u64, MPStream>,
+    pub streams: BTreeMap<u64, MPStream<'a>>,
 
     /// The size in bytes of the common control frames that are going to be sent this round.
     // common_control_frame_size: usize,
     pub common_control_frames: VecDeque<Frame>,
     // ACKS / MP_ACKS are also control frames. A scheduler might want to ack on the path where the packets
     // have bee received.
+
+    // conn: &'a mut Connection,
+    // Wrapping in option to ease tests
+    conn: Option<Rc<&'a mut Connection>>,
 }
 
-impl std::fmt::Display for MPConnState {
+impl std::fmt::Display for MPConnState<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "ConnState")?;
         for (_, p) in self.paths.iter() {
@@ -890,15 +905,9 @@ impl std::fmt::Display for MPConnState {
     }
 }
 
-impl MPConnState {
+impl<'a> MPConnState<'a> {
     /// Assemble the current state object. &mut conn needed for control frame construction
-    pub fn new(conn: &mut super::Connection) -> Self {
-        let streams: BTreeMap<_, _> = conn
-            .streams
-            .iter_streams()
-            .map(|(sid, s)| (*sid, MPStream::new(*sid, s)))
-            .collect();
-
+    pub fn new(conn: &'a mut super::Connection) -> MPConnState<'a> {
         let mut paths: BTreeMap<_, _> = conn
             .paths
             .iter()
@@ -949,10 +958,19 @@ impl MPConnState {
             path.cwnd_av = path.cwnd_av.saturating_sub(wire_len);
         }
 
+        let conn = Rc::new(conn);
+
+        let streams: BTreeMap<_, _> = conn
+            .streams
+            .iter_streams()
+            .map(|(sid, s)| (*sid, MPStream::new(*sid, s, conn.clone())))
+            .collect();
+
         Self {
             paths,
             streams,
             common_control_frames: cf,
+            conn: Some(conn),
         }
     }
 
@@ -974,11 +992,11 @@ impl MPConnState {
     }
 
     /// Get the streams in priority order.
-    pub fn stream_prio_iter(&self) -> impl Iterator<Item = u64> + use<'_> {
+    pub fn stream_prio_iter(&self) -> impl Iterator<Item = &MPStream<'_>> {
         self.streams
             .iter()
             .sorted_by_key(|(_, s)| s.urgency)
-            .map(|(sid, _)| *sid)
+            .map(|(_, s)| s)
     }
 
     /// Add a data token and simulate the cwnd and stream size changes.
@@ -1030,6 +1048,17 @@ impl MPConnState {
                 _ => true,
             })
             .is_none()
+    }
+
+    /// Persists the scheduling decisions to the QUIC state
+    pub fn finalize(self) {
+        drop(self.streams);
+        let conn = Rc::<&'a mut Connection>::try_unwrap(self.conn.unwrap())
+            .ok()
+            .unwrap();
+        for (_, path) in self.paths {
+            path.finalize(conn);
+        }
     }
 }
 
@@ -1126,6 +1155,12 @@ impl MPPath {
         }
     }
 
+    fn finalize(self, conn: &mut Connection) {
+        let p = conn.paths.get_mut(self.id).unwrap();
+        p.stream_sched_buf = Some(self.data_queue);
+        p.frame_sched_buf = Some(self.control_queue);
+    }
+
     /// Consume MPPath and return the schedule queues.
     pub fn queues(self) -> (VecDeque<DataToken>, VecDeque<Frame>) {
         (self.data_queue, self.control_queue)
@@ -1189,23 +1224,34 @@ impl MPPath {
 }
 
 ///
-#[derive(Debug, Clone, Copy)]
-pub struct MPStream {
+#[derive(Clone)]
+pub struct MPStream<'a> {
     id: u64,
     buffered: u64,
     lowest_offset: u64,
     urgency: u8,
     #[allow(dead_code)]
     incremental: bool,
+    //ranges: VecDeque<StreamRange>,
+
+    // Using Option to ease testing
+    conn: Option<Rc<&'a mut Connection>>,
 }
 
-impl std::fmt::Display for MPStream {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+pub struct MPStreamRange {
+    off: u64,
+    len: usize,
+}
+
+impl std::fmt::Display for MPStream<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "S[{}]{{ {}B }}", self.id, self.buffered)
     }
 }
 
-impl Default for MPStream {
+impl Default for MPStream<'_> {
     fn default() -> Self {
         Self {
             id: 0,
@@ -1213,19 +1259,43 @@ impl Default for MPStream {
             lowest_offset: 0,
             urgency: 127,
             incremental: true,
+            // ranges: VecDeque::new(),
+            conn: None,
         }
     }
 }
 
-impl MPStream {
-    fn new(id: u64, stream: &Stream) -> Self {
+impl<'a> MPStream<'a> {
+    fn new(
+        id: u64, stream: &Stream, conn: Rc<&'a mut Connection>,
+    ) -> MPStream<'a> {
         Self {
             id,
             buffered: stream.send.len(),
             lowest_offset: stream.send.off_front(),
             urgency: stream.urgency,
             incremental: stream.incremental,
+            conn: Some(conn),
         }
+    }
+
+    /// Return all byte ranges that need to be transmitted (includes retransmissions and new data)
+    pub fn ranges(&self) -> VecDeque<MPStreamRange> {
+        self.conn
+            .as_ref()
+            .unwrap()
+            .streams
+            .get(self.id)
+            .unwrap()
+            .send
+            .data
+            .iter()
+            .filter(|b| !b.is_empty())
+            .map(|b| MPStreamRange {
+                off: b.off(),
+                len: b.len(),
+            })
+            .collect()
     }
 }
 

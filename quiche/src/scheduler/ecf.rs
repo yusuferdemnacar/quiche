@@ -118,7 +118,7 @@ impl SimulatedPacketScheduler for ECF {
     }
 }
 
-impl ECF {
+impl<'a> ECF {
     fn pf_pid(&self, state: &MPConnState) -> crate::Result<usize> {
         state
             .paths
@@ -138,12 +138,12 @@ impl ECF {
             .map(|(pid, _)| *pid)
     }
 
-    fn streams(&self, state: &MPConnState) -> BTreeMap<u64, MPStream> {
+    fn streams(&self, state: &MPConnState<'a>) -> BTreeMap<u64, MPStream<'a>> {
         state
             .streams
             .iter()
             .filter(|(_, s)| s.buffered > 0)
-            .map(|(&k, &v)| (k, v))
+            .map(|(k, v)| (*k, v.clone()))
             .collect()
     }
 
@@ -204,15 +204,18 @@ impl ECF {
 mod tests {
     use std::time::Duration;
 
-    use crate::scheduler::FrameScheduler;
+    use crate::{scheduler::FrameScheduler, testing};
 
     use super::*;
 
-    fn two_paths_state() -> MPConnState {
+    #[test_log::test]
+    fn ecf_sim_fast_path() {
+        let mut scheduler = ECF::default();
         let mut state = MPConnState {
             paths: Default::default(),
             streams: Default::default(),
             common_control_frames: Default::default(),
+            conn: None,
         };
 
         let mut ps = MPPath::default();
@@ -239,14 +242,6 @@ mod tests {
         s1.buffered = 1000;
         state.streams.insert(s1.id, s1);
 
-        state
-    }
-
-    #[test_log::test]
-    fn ecf_sim_fast_path() {
-        let mut scheduler = ECF::default();
-        let mut state = two_paths_state();
-
         let (pid, token) = scheduler.next_path(&mut state, 0).unwrap();
 
         assert_eq!(pid, 1);
@@ -260,7 +255,37 @@ mod tests {
     #[test_log::test]
     fn ecf_frame_fast_path() {
         let mut scheduler = ECF::default();
-        let mut state = two_paths_state();
+
+        let mut state = MPConnState {
+            paths: Default::default(),
+            streams: Default::default(),
+            common_control_frames: Default::default(),
+            conn: None,
+        };
+
+        let mut ps = MPPath::default();
+        ps.id = 0;
+        ps.cwnd = 5000;
+        ps.cwnd_av = 5000;
+        ps.rtt = Duration::from_millis(20);
+        state.paths.insert(ps.id, ps);
+
+        let mut pf = MPPath::default();
+        pf.id = 1;
+        pf.cwnd = 5000;
+        pf.cwnd_av = 5000;
+        pf.rtt = Duration::from_millis(10);
+        state.paths.insert(pf.id, pf);
+
+        let mut s0 = MPStream::default();
+        s0.id = 0;
+        s0.buffered = 1000;
+        state.streams.insert(s0.id, s0);
+
+        let mut s1 = MPStream::default();
+        s1.id = 4;
+        s1.buffered = 1000;
+        state.streams.insert(s1.id, s1);
 
         trace!("{state}");
         scheduler.schedule(&mut state).unwrap();
@@ -275,10 +300,12 @@ mod tests {
     #[test_log::test]
     fn ecf_frame_wait_for_pf() {
         let mut scheduler = ECF::default();
+
         let mut state = MPConnState {
             paths: Default::default(),
             streams: Default::default(),
             common_control_frames: Default::default(),
+            conn: None,
         };
 
         // pf is full
