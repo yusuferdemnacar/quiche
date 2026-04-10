@@ -115,8 +115,8 @@ pub enum FrameSchedulerAlgo {
     ECF,
     /// The Stream-Aware ECF frame scheduler
     SAECF,
-    // /// Improves the performance of a selected stream.
-    // PrioStream,
+    /// Improves the performance of a selected stream.
+    PrioStream(u64),
 }
 
 impl std::str::FromStr for FrameSchedulerAlgo {
@@ -136,6 +136,11 @@ impl std::str::FromStr for FrameSchedulerAlgo {
             "saecf" => Ok(SAECF),
             "sa-ecf" => Ok(SAECF),
             // "priostream" => Ok(PrioStream),
+            s if s.starts_with("priostream-") => {
+                let (_, post) = s.split_at("priostream-".len());
+                let sid = u64::from_str(post).map_err(|_| crate::Error::MultipathScheduler)?;
+                Ok(PrioStream(sid))
+            },
             _ => Err(crate::Error::MultipathScheduler),
         }
     }
@@ -152,7 +157,7 @@ impl std::fmt::Display for FrameSchedulerAlgo {
             Redundant => write!(f, "Redundant"),
             ECF => write!(f, "ECF"),
             SAECF => write!(f, "SA-ECF"),
-            // PrioStream => write!(f, "PrioStream"),
+            PrioStream(sid) => write!(f, "PrioStream-{sid}"),
         }
     }
 }
@@ -287,9 +292,9 @@ impl From<FrameSchedulerAlgo> for SchedulerImpl {
             FrameSchedulerAlgo::SAECF => {
                 SchedulerImpl::Frame(Box::new(saecf::SAECF::default()))
             },
-            // FrameSchedulerAlgo::PrioStream => {
-            //     SchedulerImpl::Frame(Box::new(priostream::PrioStream::default()))
-            // },
+            FrameSchedulerAlgo::PrioStream(sid) => {
+                SchedulerImpl::Frame(Box::new(priostream::PrioStream::new(sid)))
+            },
         }
     }
 }
@@ -876,7 +881,7 @@ impl std::fmt::Display for DataToken {
 #[derive(Default)]
 pub struct MPConnState<'a> {
     /// Map containing all active (validated and post-handshake) paths.
-    pub paths: BTreeMap<usize, MPPath>,
+    pub paths: BTreeMap<usize, MPPath<'a>>,
 
     /// Map contains all opened but unifinished streams (non-fin or with unacked data).
     pub streams: BTreeMap<u64, MPStream<'a>>,
@@ -959,6 +964,9 @@ impl<'a> MPConnState<'a> {
         }
 
         let conn = Rc::new(conn);
+        for (_, path) in paths.iter_mut() {
+            path.conn = Some(conn.clone());
+        }
 
         let streams: BTreeMap<_, _> = conn
             .streams
@@ -1051,8 +1059,13 @@ impl<'a> MPConnState<'a> {
     }
 
     /// Persists the scheduling decisions to the QUIC state
-    pub fn finalize(self) {
+    pub fn finalize(mut self) {
+        // Drop all Rc conn references
         drop(self.streams);
+        for (_, path) in self.paths.iter_mut() {
+            path.conn = None;
+        }
+
         let conn = Rc::<&'a mut Connection>::try_unwrap(self.conn.unwrap())
             .ok()
             .unwrap();
@@ -1063,8 +1076,8 @@ impl<'a> MPConnState<'a> {
 }
 
 ///
-#[derive(Debug, Clone)]
-pub struct MPPath {
+#[derive(Clone)]
+pub struct MPPath<'a> {
     id: usize,
     dcid_len: usize,
     next_pn: u64,
@@ -1081,9 +1094,11 @@ pub struct MPPath {
     control_queue: VecDeque<Frame>,
     // send_control_frames: bool,
     // path_specific_control_frame_size: usize,
+
+    conn: Option<Rc<&'a mut Connection>>,
 }
 
-impl std::fmt::Display for MPPath {
+impl std::fmt::Display for MPPath<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
@@ -1108,7 +1123,7 @@ impl std::fmt::Display for MPPath {
 }
 
 /// Used in tests.
-impl Default for MPPath {
+impl Default for MPPath<'_> {
     fn default() -> Self {
         Self {
             id: 0,
@@ -1123,11 +1138,12 @@ impl Default for MPPath {
             loss_probes: 0,
             data_queue: Default::default(),
             control_queue: Default::default(),
+            conn: None,
         }
     }
 }
 
-impl MPPath {
+impl<'a> MPPath<'a> {
     fn new(id: usize, path: &Path, dcid_len: usize, next_pn: u64) -> Self {
         let max_datagram_size = path.recovery.max_datagram_size();
         let loss_probes = path.recovery.loss_probes[Epoch::Application];
@@ -1152,18 +1168,23 @@ impl MPPath {
             control_queue: Default::default(),
             // send_control_frames: false,
             // path_specific_control_frame_size: 0,
+            conn: None,
         }
+    }
+
+    fn inflight(&self) -> impl Iterator<Item = MPInflightFrame> + '_ {
+        let sent = &self.conn.as_ref().unwrap().paths.get(self.id).unwrap().recovery.sent[Epoch::Application];
+        sent.iter()
+            .filter(|s| s.time_acked.is_none()) // Doesn't happen in practice anyway
+            .flat_map(|s| {
+                s.frames.iter().map(move |f| MPInflightFrame { frame: f.clone(), time_sent: s.time_sent }) // todo fix
+            })
     }
 
     fn finalize(self, conn: &mut Connection) {
         let p = conn.paths.get_mut(self.id).unwrap();
         p.stream_sched_buf = Some(self.data_queue);
         p.frame_sched_buf = Some(self.control_queue);
-    }
-
-    /// Consume MPPath and return the schedule queues.
-    pub fn queues(self) -> (VecDeque<DataToken>, VecDeque<Frame>) {
-        (self.data_queue, self.control_queue)
     }
 
     /// TODO: take stream flow control limit into account
@@ -1223,6 +1244,11 @@ impl MPPath {
     }
 }
 
+struct MPInflightFrame {
+    frame: frame::Frame,
+    time_sent: Instant,
+}
+
 ///
 #[derive(Clone)]
 pub struct MPStream<'a> {
@@ -1232,7 +1258,6 @@ pub struct MPStream<'a> {
     urgency: u8,
     #[allow(dead_code)]
     incremental: bool,
-    //ranges: VecDeque<StreamRange>,
 
     // Using Option to ease testing
     conn: Option<Rc<&'a mut Connection>>,
@@ -1259,7 +1284,6 @@ impl Default for MPStream<'_> {
             lowest_offset: 0,
             urgency: 127,
             incremental: true,
-            // ranges: VecDeque::new(),
             conn: None,
         }
     }

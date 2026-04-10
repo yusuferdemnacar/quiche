@@ -1407,23 +1407,92 @@ impl SendBuf {
     }
 
 
-    pub fn emit_from_off(&mut self, out: &mut [u8], off: u64) -> Result<(usize, bool)> {
-        //make sure not to write past the maximum offset
-        let mut out_len = std::cmp::min(out.len(), (self.off - off) as usize);
-        //let out_off = std::cmp::min(self.off_front(), off);
-        let out_off = off;
+    /// Writes data from the send buffer into `out`, starting from the given
+    /// stream offset `off` and reading up to `len` bytes.
+    ///
+    /// This is the retransmission / out-of-order path used by multipath
+    /// scheduling. The number of bytes actually written is constrained by
+    /// the smallest of: `out.len()`, `len`, the data still buffered at the
+    /// requested offset, and the stream's highest written offset
+    /// (`self.off`).
+    ///
+    /// The caller may request any offset. Based on where the requested range
+    /// sits relative to the earliest offset still physically buffered
+    /// (front buffer's `off`) and the current sequential front
+    /// (`self.off_front()`), the function handles four situations:
+    ///
+    /// 1. **Below earliest (acked & dropped).** Bytes requested below the
+    ///    earliest buffered offset are gone. The start is silently clamped
+    ///    upward and the returned `actual_off` reflects that clamping. If
+    ///    the entire range is below the earliest offset, it behaves like a
+    ///    normal `emit()` from `off_front` (case 3) starting at the clamp
+    ///    point.
+    ///
+    /// 2. **Retransmission** (`earliest_off <= actual_off` and the whole
+    ///    emitted range stays strictly below `off_front`). Data that was
+    ///    emitted already but not yet acked is still buffered and is
+    ///    re-read from here. No sequential state is advanced; `self.pos`,
+    ///    `self.len`, and the per-buffer `pos` are preserved so a
+    ///    subsequent `emit()` still starts at `off_front`.
+    ///
+    /// 3. **Sequential / crossing** (`actual_off <= off_front` and the
+    ///    emitted range reaches or passes `off_front`). The portion
+    ///    strictly below `off_front` is retransmission; the portion at or
+    ///    past `off_front` advances `self.pos` / `self.len` just like a
+    ///    normal `emit()`. An exact-at-front read (`actual_off ==
+    ///    off_front`) is the degenerate case.
+    ///
+    /// 4. **Out-of-order** (`actual_off > off_front`). Reads data from a
+    ///    future offset without advancing sequential state. The range is
+    ///    recorded in `self.written_off_ranges` so that a later call whose
+    ///    sequential progress catches up to this range can skip over it
+    ///    instead of re-emitting the same bytes. When such a catch-up
+    ///    happens, `self.pos` is fast-forwarded and `self.len` is reduced
+    ///    by the skipped span.
+    ///
+    /// On success, returns a tuple containing:
+    /// - `usize`: the number of bytes actually written to `out`,
+    /// - `u64`: the actual starting stream offset of the data written to
+    ///   `out` (may differ from `off` when case 1 applies),
+    /// - `bool`: `true` if the emitted range ends exactly at the stream's
+    ///   final offset (i.e., carries the fin bit).
+    pub fn emit_from_off(&mut self, out: &mut [u8], off: u64, len: usize) -> Result<(usize, u64, bool)> {
+        // Clamp the requested offset to the earliest offset still physically
+        // held in the send buffer. Data before that has been acked and
+        // dropped, and can no longer be retransmitted. Data between
+        // `data.front().off` and `off_front()` has been emitted already but is
+        // still buffered (pending ack), so it *is* re-readable for
+        // retransmission.
+        let earliest_off = self
+            .data
+            .front()
+            .map(|b| b.off)
+            .unwrap_or(self.off);
+        let actual_off = cmp::max(off, earliest_off);
+        let requested_end = off + len as u64;
 
-        let mut next_off = out_off;
+        let mut next_off = actual_off;
+        let end_off = cmp::min(requested_end, self.off);
 
-        let update_self = self.off_front() < out_off + out_len as u64 && self.off_front() >= out_off;
-        let off_beyond_stream_off = self.off_front() < out_off;
+        // Output buffer size limit
+        let mut out_len = cmp::min(out.len(), (end_off.saturating_sub(actual_off)) as usize);
+        let initial_out_len = out_len;
 
-        // println!("Emitting: out_len: {:?}, self.off_front: {:?}, from off: {:?}, self_off: {:?}", out_len, self.off_front(), off, self.off);
+        // Captured boundary between "already-emitted" (retransmittable) and
+        // "not-yet-emitted" (new) data. The read can fall entirely before it
+        // (retransmission), entirely after it (out-of-order), exactly at it
+        // (normal sequential emit), or straddle it (crossing: retrans for the
+        // portion below, new emit for the portion at/above).
+        //
+        // A pure out-of-order read never advances sequential state; its range
+        // is tracked in `written_off_ranges` so a later sequential `emit()`
+        // can skip over it.
+        let off_front = self.off_front();
+        let is_ooo_read = actual_off > off_front;
 
-        // 684, 1017612, 1016928
         while out_len > 0
             && !self.data.is_empty()
-            && (self.off_front() < self.off || off < self.off)
+            && next_off < end_off
         {
             let pos = self.get_pos_from_off(next_off);
             let buf = match self.data.get_mut(pos) {
@@ -1431,84 +1500,108 @@ impl SendBuf {
                 None => break,
             };
 
-            buf.log();
-
             let buf_off = buf.off;
-            // TODO: fix subtract wiith overflow, e.g. 
-            // rangeBuf len: len - (pos - start) = 756 - (418 - 0)
-            // next_off - buf_off = 2544860 - 2545737
+            if next_off < buf_off {
+                // Gap in data!
+                break;
+            }
 
-            trace!("next_off - buf_off = {next_off} - {buf_off}");
-            let buf_pos = next_off - buf_off;
+            if next_off >= buf.max_off() {
+                // next_off is beyond this buffer
+                break;
+            }
+
+            let buf_pos_offset = (next_off - buf_off) as usize;
             let old_buf_pos = buf.pos;
-            buf.pos = buf_pos as usize;
-            buf.log();
-            let buf_len = std::cmp::min(buf.len(), out_len);
-            let partial =  buf_len < buf.len();
+            buf.pos = buf.start + buf_pos_offset;
 
-            let out_pos = (next_off - out_off) as usize;
+            let buf_len = cmp::min(buf.len(), out_len);
+            let partial = buf_len < buf.len();
 
+            let out_pos = (next_off - actual_off) as usize;
             out[out_pos..out_pos + buf_len].copy_from_slice(&buf[..buf_len]);
 
             out_len -= buf_len;
+            let new_next_off = next_off + buf_len as u64;
 
-            next_off = buf.off() + buf_len as u64;
-            let max_off = std::cmp::max(old_buf_pos, buf_pos as usize + buf_len);
+            // Decide whether to advance sequential state for this iteration.
+            // We only advance if this is not a pure OOO read AND the iteration
+            // emits data at or past the captured `off_front` (i.e. we've
+            // reached the "new data" region).
+            let advances_self = !is_ooo_read && new_next_off > off_front;
 
-            if update_self {
-                self.len -= (max_off - old_buf_pos ) as u64;
-                buf.pos = max_off;
+            if advances_self {
+                // Only the portion of this iteration at or past `off_front`
+                // counts as newly emitted; the portion strictly below it is
+                // retransmission and must not decrement `self.len` again.
+                let advance_start_off = cmp::max(next_off, off_front);
+                let advance_start_in_buf =
+                    buf.start + (advance_start_off - buf_off) as usize;
+                let new_buf_pos = buf.start + (new_next_off - buf_off) as usize;
+                let effective_start = cmp::max(old_buf_pos, advance_start_in_buf);
+                if new_buf_pos > effective_start {
+                    self.len -= (new_buf_pos - effective_start) as u64;
+                }
+                buf.pos = cmp::max(old_buf_pos, new_buf_pos);
                 if !partial && self.pos <= pos {
                     self.pos += 1;
                 }
-            }
-            else {
+            } else {
+                // Retransmission or OOO read: restore the buffer position so
+                // no sequential progress is recorded.
                 buf.pos = old_buf_pos;
             }
+
+            next_off = new_next_off;
+
             if partial {
                 break;
             }
         }
 
-        if off_beyond_stream_off {
-            let mut written_off_ranges = self.written_off_ranges.take().unwrap_or_default();
-            match written_off_ranges.get(&off) {
-                Some(end) => {
-                    if *end < next_off {
-                        written_off_ranges.insert(off, next_off);
-                    }
-                },
-                None => {
-                    written_off_ranges.insert(off, next_off);
-                },
-            }
-
+        // Track the range only for pure out-of-order reads, so a later
+        // sequential `emit()` can skip over it. Retransmission and crossing
+        // reads don't need tracking: retransmitted bytes are already below
+        // `off_front`, and the crossing portion was already folded into
+        // sequential state above.
+        if is_ooo_read && next_off > actual_off {
+            let mut written_off_ranges =
+                self.written_off_ranges.take().unwrap_or_default();
+            let entry = written_off_ranges.entry(actual_off).or_insert(0);
+            *entry = cmp::max(*entry, next_off);
             self.written_off_ranges = Some(written_off_ranges);
         }
 
         let fin = self.fin_off == Some(next_off);
         self.emit_off = cmp::max(self.emit_off, next_off);
 
-        let written_off_ranges = self.written_off_ranges.take().unwrap_or_default();
-        written_off_ranges.iter().for_each(|(s,e)| {
+        // Merge any previously-tracked OOO ranges that the sequential front
+        // has now caught up with. For each such range [s, e) where
+        // `s <= off_front < e`, fast-forward the sequential position to
+        // offset `e`: jump `self.pos` to the buffer containing `e`, advance
+        // that buffer's `pos` to `e`, and reduce `self.len` by `e -
+        // off_front`. Any intermediate buffers are implicitly skipped by the
+        // `self.pos` jump; they'll be dropped later via `ack_and_drop`.
+        if let Some(mut written_off_ranges) = self.written_off_ranges.take() {
             let off_front = self.off_front();
-
-            if *s <= off_front && *e > off_front {
-                let pos = self.get_pos_from_off(*e);
-                match self.data.get_mut(pos) {
-                    Some(buf) => {
-                        buf.pos = (*e - buf.off) as usize;
+            written_off_ranges.retain(|&s, e| {
+                if s <= off_front && *e > off_front {
+                    let pos = self.get_pos_from_off(*e);
+                    if let Some(buf) = self.data.get_mut(pos) {
+                        buf.pos = buf.start + (*e - buf.off) as usize;
                         self.pos = pos;
                         self.len -= *e - off_front;
-                    },
-                    None => {},
+                    }
+                    return false;
                 }
+                *e > off_front
+            });
+            if !written_off_ranges.is_empty() {
+                self.written_off_ranges = Some(written_off_ranges);
             }
-        });
+        }
 
-        self.written_off_ranges = Some(written_off_ranges.iter().filter(|(_, e)| **e >= self.off_front()).map(|(s,e)| (*s, *e)).collect());
-
-        Ok((out.len() - out_len, fin))
+        Ok((initial_out_len - out_len, actual_off, fin))
     }
 
     /// Updates the max_data limit to the given value.
@@ -3670,11 +3763,13 @@ mod tests {
         let _ = sbuf_2.emit(&mut out_2[0..off]);
         assert_eq!(out_1, out_2);
 
-        let o1 = sbuf_1.emit(&mut out_1[off..]);
-        let o2 = sbuf_2.emit_from_off(&mut out_2[off..], off as u64);
+        let o1 = sbuf_1.emit(&mut out_1[off..]).unwrap();
+        let out_2_len = out_2[off..].len();
+        let o2 = sbuf_2.emit_from_off(&mut out_2[off..], off as u64, out_2_len).unwrap();
 
         assert_eq!(out_1, out_2);
-        assert_eq!(o1, o2);
+        assert_eq!(o1, (o2.0, o2.2));
+        assert_eq!(o2.1, off as u64);
 
         assert_eq!(sbuf_1.pos, sbuf_2.pos);
         assert_eq!(sbuf_1.emit_off, sbuf_2.emit_off);
@@ -3714,11 +3809,12 @@ mod tests {
         let dup_len = 10;
         assert!(dup_off + dup_len < off);
 
-        let dup = match sbuf_2.emit_from_off(&mut out_2[dup_off..dup_off+dup_len], dup_off as u64) {
+        let dup = match sbuf_2.emit_from_off(&mut out_2[dup_off..dup_off+dup_len], dup_off as u64, dup_len) {
             Ok(v) => v,
             Err(_) => panic!("emit_from_off provided an error!"),
         };
         assert_eq!(dup.0, dup_len);
+        assert_eq!(dup.1, dup_off as u64);
 
 
         let o1 = sbuf_1.emit(&mut out_1[off..]);
@@ -3764,7 +3860,7 @@ mod tests {
         let second_off = off + 30;
         let lower_off = off -5;
         let _ = sbuf_1.emit(&mut out_1[off..second_off]);
-        let _ = sbuf_2.emit_from_off(&mut out_2[lower_off..second_off], lower_off as u64);
+        let _ = sbuf_2.emit_from_off(&mut out_2[lower_off..second_off], lower_off as u64, second_off - lower_off);
 
         assert_eq!(out_1, out_2);
         assert_eq!(sbuf_1.pos, sbuf_2.pos);
@@ -3827,7 +3923,7 @@ mod tests {
 
         let emit_off = 123;
         let emit_off_len = 33;
-        let _ = sbuf_2.emit_from_off(&mut out_2[emit_off..emit_off+emit_off_len], emit_off as u64);
+        let _ = sbuf_2.emit_from_off(&mut out_2[emit_off..emit_off+emit_off_len], emit_off as u64, emit_off_len);
 
 
         let o1 = sbuf_1.emit(&mut out_1[off..]);
@@ -3873,10 +3969,10 @@ mod tests {
 
         let emit_off = 123;
         let emit_off_len = 33;
-        let _ = sbuf_2.emit_from_off(&mut out_2[emit_off..emit_off+emit_off_len], emit_off as u64);
+        let _ = sbuf_2.emit_from_off(&mut out_2[emit_off..emit_off+emit_off_len], emit_off as u64, emit_off_len);
 
         let _ = sbuf_1.emit(&mut out_1[off..emit_off+emit_off_len]);
-        let _ = sbuf_2.emit_from_off(&mut out_2[off..emit_off+1], off as u64);
+        let _ = sbuf_2.emit_from_off(&mut out_2[off..emit_off+1], off as u64, emit_off + 1 - off);
 
 
         let _ = sbuf_1.emit(&mut out_1[emit_off+emit_off_len..]);
@@ -3890,5 +3986,235 @@ mod tests {
         assert_eq!(sbuf_1.len, sbuf_2.len);
         assert_eq!(sbuf_1.fin_off, sbuf_2.fin_off);
 
+    }
+
+    #[test]
+    fn test_emit_from_off_gap() {
+        let mut send_buf = SendBuf::new(100);
+
+        // Add some data to the send buffer
+        send_buf.write(b"hello world", false).unwrap();
+
+        // Let's say "hello " is 6 bytes. We ack the first 6 bytes.
+        send_buf.ack_and_drop(0, 6);
+
+        // Now send_buf.data[0].off is 5.
+        assert_eq!(send_buf.off_front(), 5);
+
+        // The scheduler wants to emit from offset 0, which was already dropped!
+        let mut out = [0; 10];
+        let (len, actual_off, _) = send_buf.emit_from_off(&mut out, 0, 10).unwrap();
+        
+        assert_eq!(actual_off, 5);
+        assert_eq!(len, 5); // "world" is 5 bytes
+        assert_eq!(&out[..5], b" worl", "out contains '{}'", String::from_utf8_lossy(&out[..]));
+    }
+
+    #[test]
+    fn test_emit_from_off_basic() {
+        let mut send_buf = SendBuf::new(100);
+        send_buf.write(b"hello world", false).unwrap();
+
+        let mut out = [0; 5];
+        let (len, actual_off, fin) = send_buf.emit_from_off(&mut out, 0, 5).unwrap();
+        assert_eq!(len, 5);
+        assert_eq!(actual_off, 0);
+        assert!(!fin);
+        assert_eq!(&out, b"hello");
+        assert_eq!(send_buf.off_front(), 5);
+    }
+
+    #[test]
+    fn test_emit_from_off_middle() {
+        let mut send_buf = SendBuf::new(100);
+        send_buf.write(b"hello world", false).unwrap();
+
+        let mut out = [0; 5];
+        // Read "world" starting at offset 6
+        let (len, actual_off, fin) = send_buf.emit_from_off(&mut out, 6, 5).unwrap();
+        assert_eq!(len, 5);
+        assert_eq!(actual_off, 6);
+        assert!(!fin);
+        assert_eq!(&out, b"world");
+        assert_eq!(send_buf.off_front(), 0); // Should NOT have advanced
+    }
+
+    #[test]
+    fn test_emit_from_off_past_end() {
+        let mut send_buf = SendBuf::new(100);
+        send_buf.write(b"hello", true).unwrap();
+
+        let mut out = [0; 10];
+        // Read starting at offset 3
+        let (len, actual_off, fin) = send_buf.emit_from_off(&mut out, 3, 10).unwrap();
+        assert_eq!(len, 2); // Only 2 bytes available from offset 3 (at offsets 3 and 4)
+        assert_eq!(actual_off, 3);
+        assert!(fin);
+        assert_eq!(&out[..2], b"lo");
+    }
+
+    #[test]
+    fn test_emit_from_off_gap_advancement() {
+        let mut send_buf = SendBuf::new(100);
+        // SEND_BUFFER_SIZE is 5 in tests
+        send_buf.write(b"0123456789ABCDE", false).unwrap();
+
+        send_buf.ack_and_drop(0, 5); // data[0] is gone. off_front() = 5
+        assert_eq!(send_buf.off_front(), 5);
+
+        let mut out = [0; 10];
+        // Ask for 10 bytes from offset 0.
+        // It should skip 0..5 (no skip in out, just start from first available)
+        let (len, actual_off, fin) = send_buf.emit_from_off(&mut out, 0, 10).unwrap();
+        assert_eq!(len, 5); // From 5 to 10
+        assert_eq!(actual_off, 5);
+        assert!(!fin);
+        assert_eq!(&out[..5], b"56789");
+        assert_eq!(send_buf.off_front(), 10); // Should have advanced to 10
+    }
+
+    #[test]
+    fn test_emit_unacked() {
+        let mut send_buf = SendBuf::new(100);
+        // SEND_BUFFER_SIZE is 5 in tests
+        send_buf.write(b"0123456789ABCDE", false).unwrap();
+
+        let mut out = [0; 10];
+        let (len, fin) = send_buf.emit(&mut out).unwrap();
+        assert_eq!(len, 10);
+        assert!(!fin);
+        assert_eq!(send_buf.off_front(), 10);
+        assert_eq!(&out[..10], b"0123456789");
+
+        // Retrans a slice of the already-emitted (but unacked) region.
+        // The emitted range [2, 7) is strictly below off_front=10, so this
+        // is a pure retransmission (case 2): no sequential state should
+        // change.
+        let before_len = send_buf.len();
+        let mut out = [0; 10];
+        let (len, actual_off, fin) =
+            send_buf.emit_from_off(&mut out, 2, 5).unwrap();
+        assert_eq!(len, 5, "out={out:?}");
+        assert_eq!(actual_off, 2);
+        assert!(!fin);
+        assert_eq!(&out[..5], b"23456");
+        assert_eq!(send_buf.off_front(), 10);
+        assert_eq!(send_buf.len(), before_len);
+    }
+
+    #[test]
+    fn test_emit_from_off_retrans_fin() {
+        // Case 2 — retransmitting a range that ends at fin_off must still
+        // carry the fin bit.
+        let mut send_buf = SendBuf::new(100);
+        send_buf.write(b"hello", true).unwrap();
+
+        // Consume everything sequentially so off_front == 5 == fin_off.
+        let mut scratch = [0; 5];
+        let (_, fin) = send_buf.emit(&mut scratch).unwrap();
+        assert!(fin);
+        assert_eq!(send_buf.off_front(), 5);
+
+        // Retransmit the full range [0, 5). fin_off == 5 == next_off after
+        // the read, so the call must report fin=true.
+        let before_len = send_buf.len();
+        let mut out = [0; 5];
+        let (len, actual_off, fin) =
+            send_buf.emit_from_off(&mut out, 0, 5).unwrap();
+        assert_eq!(len, 5);
+        assert_eq!(actual_off, 0);
+        assert!(fin);
+        assert_eq!(&out, b"hello");
+        // Pure retransmission: sequential state is untouched.
+        assert_eq!(send_buf.off_front(), 5);
+        assert_eq!(send_buf.len(), before_len);
+
+        // Retransmit a prefix that does NOT reach fin_off — fin must be
+        // false, but the data must still be correct.
+        let mut out = [0; 3];
+        let (len, actual_off, fin) =
+            send_buf.emit_from_off(&mut out, 0, 3).unwrap();
+        assert_eq!(len, 3);
+        assert_eq!(actual_off, 0);
+        assert!(!fin);
+        assert_eq!(&out, b"hel");
+    }
+
+    #[test]
+    fn test_emit_from_off_beyond_stream_end() {
+        // Requesting an offset past the highest written offset returns
+        // zero bytes without mutating state or panicking.
+        let mut send_buf = SendBuf::new(100);
+        send_buf.write(b"hello", false).unwrap();
+        assert_eq!(send_buf.off_back(), 5);
+
+        let before_front = send_buf.off_front();
+        let before_len = send_buf.len();
+        let mut out = [0; 10];
+        let (len, _actual_off, fin) =
+            send_buf.emit_from_off(&mut out, 20, 10).unwrap();
+        assert_eq!(len, 0);
+        assert!(!fin);
+        assert_eq!(send_buf.off_front(), before_front);
+        assert_eq!(send_buf.len(), before_len);
+        assert_eq!(out, [0; 10]);
+
+        // Requesting exactly at the end also returns zero bytes.
+        let (len, _actual_off, fin) =
+            send_buf.emit_from_off(&mut out, 5, 4).unwrap();
+        assert_eq!(len, 0);
+        assert!(!fin);
+    }
+
+    #[test]
+    fn test_emit_from_off_cross_within_buffer() {
+        // Case 3 (crossing) where a *single* buffer straddles off_front.
+        // With SEND_BUFFER_SIZE=5, we need a buffer that's been partially
+        // consumed by a prior emit so that off_front lands inside it.
+        let mut send_buf = SendBuf::new(100);
+        send_buf.write(b"0123456789", false).unwrap();
+
+        // Consume 3 bytes; now off_front == 3 and buffer 0 ([0, 5)) still
+        // physically holds bytes "012" below off_front and "34" at/above.
+        let mut scratch = [0; 3];
+        let (emit_len, _) = send_buf.emit(&mut scratch).unwrap();
+        assert_eq!(emit_len, 3);
+        assert_eq!(send_buf.off_front(), 3);
+        let len_before = send_buf.len();
+        assert_eq!(len_before, 7);
+
+        // Cross within buffer 0: request [0, 5). The slice [0, 3) is
+        // retransmission, [3, 5) is new sequential progress, all inside
+        // one buffer.
+        let mut out = [0; 5];
+        let (len, actual_off, fin) =
+            send_buf.emit_from_off(&mut out, 0, 5).unwrap();
+        assert_eq!(len, 5);
+        assert_eq!(actual_off, 0);
+        assert!(!fin);
+        assert_eq!(&out, b"01234");
+
+        // Only the portion [3, 5) should have been accounted as new
+        // progress — 2 bytes. off_front must advance to 5.
+        assert_eq!(send_buf.off_front(), 5);
+        assert_eq!(send_buf.len(), len_before - 2);
+    }
+
+    #[test]
+    fn test_emit_from_off_len_smaller_than_out() {
+        // The `len` argument must bound the emitted byte count even when
+        // `out` has more room available.
+        let mut send_buf = SendBuf::new(100);
+        send_buf.write(b"0123456789", false).unwrap();
+
+        let mut out = [0; 10];
+        let (len, actual_off, fin) =
+            send_buf.emit_from_off(&mut out, 2, 3).unwrap();
+        assert_eq!(len, 3);
+        assert_eq!(actual_off, 2);
+        assert!(!fin);
+        assert_eq!(&out[..3], b"234");
+        // Bytes past the requested len must be untouched.
+        assert_eq!(&out[3..], &[0; 7]);
     }
 }

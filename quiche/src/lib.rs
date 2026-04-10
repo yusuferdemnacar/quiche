@@ -5042,7 +5042,6 @@ impl Connection {
 
         state.finalize();
 
-
         Ok(())
     }
 
@@ -5807,7 +5806,10 @@ impl Connection {
                             },
                         };
 
-                        let stream_off = off.unwrap_or(stream.send.off_front());
+                        let mut stream_off = off.unwrap_or(stream.send.off_front());
+                        if stream_off < stream.send.off_front() {
+                            stream_off = stream.send.off_front();
+                        }
 
                         // Encode the frame.
                         //
@@ -5842,15 +5844,20 @@ impl Connection {
                             b.split_at(hdr_off + hdr_len)?;
 
                         // Write stream data into the packet buffer.
-                        let (len, fin) = if let Some(off) = off {
+                        let (len, actual_off, fin) = if off.is_some() {
+                            let requested_len = len_to_write.unwrap_or(max_len);
                             stream
                                 .send
-                                .emit_from_off(&mut stream_payload.as_mut()[..max_len], off)?
+                                .emit_from_off(&mut stream_payload.as_mut()[..max_len], stream_off, requested_len)?
                         } else {
-                            stream
+                            let (len, fin) = stream
                                 .send
-                                .emit(&mut stream_payload.as_mut()[..max_len])?
+                                .emit(&mut stream_payload.as_mut()[..max_len])?;
+                            (len, stream_off, fin)
                         };
+
+                        // Use the actual offset for the frame header
+                        let stream_off = actual_off;
 
                         // Don't requeue if len_to_write is None
                         if let Some(len_to_write) = len_to_write {
