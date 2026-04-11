@@ -1624,6 +1624,11 @@ impl SendBuf {
         self.acked.insert(off..off + len as u64);
     }
 
+    /// Returns the ranges of data offsets that have been acked.
+    pub fn acked_ranges(&self) -> &ranges::RangeSet {
+        &self.acked
+    }
+
     pub fn ack_and_drop(&mut self, off: u64, len: usize) {
         self.ack(off, len);
 

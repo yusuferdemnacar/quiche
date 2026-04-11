@@ -16,6 +16,7 @@ use crate::SendInfo;
 use crate::SendInstructions;
 use crate::Type;
 
+use std::cmp;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::fmt::Debug;
@@ -116,7 +117,7 @@ pub enum FrameSchedulerAlgo {
     /// The Stream-Aware ECF frame scheduler
     SAECF,
     /// Improves the performance of a selected stream.
-    PrioStream(u64),
+    ReinjectStream(u64),
 }
 
 impl std::str::FromStr for FrameSchedulerAlgo {
@@ -135,11 +136,11 @@ impl std::str::FromStr for FrameSchedulerAlgo {
             "ecf" => Ok(ECF),
             "saecf" => Ok(SAECF),
             "sa-ecf" => Ok(SAECF),
-            // "priostream" => Ok(PrioStream),
-            s if s.starts_with("priostream-") => {
-                let (_, post) = s.split_at("priostream-".len());
-                let sid = u64::from_str(post).map_err(|_| crate::Error::MultipathScheduler)?;
-                Ok(PrioStream(sid))
+            s if s.starts_with("reinjectstream-") => {
+                let (_, post) = s.split_at("reinjectstream-".len());
+                let sid = u64::from_str(post)
+                    .map_err(|_| crate::Error::MultipathScheduler)?;
+                Ok(ReinjectStream(sid))
             },
             _ => Err(crate::Error::MultipathScheduler),
         }
@@ -157,7 +158,7 @@ impl std::fmt::Display for FrameSchedulerAlgo {
             Redundant => write!(f, "Redundant"),
             ECF => write!(f, "ECF"),
             SAECF => write!(f, "SA-ECF"),
-            PrioStream(sid) => write!(f, "PrioStream-{sid}"),
+            ReinjectStream(sid) => write!(f, "ReinjectStream-{sid}"),
         }
     }
 }
@@ -292,8 +293,8 @@ impl From<FrameSchedulerAlgo> for SchedulerImpl {
             FrameSchedulerAlgo::SAECF => {
                 SchedulerImpl::Frame(Box::new(saecf::SAECF::default()))
             },
-            FrameSchedulerAlgo::PrioStream(sid) => {
-                SchedulerImpl::Frame(Box::new(priostream::PrioStream::new(sid)))
+            FrameSchedulerAlgo::ReinjectStream(sid) => {
+                SchedulerImpl::Frame(Box::new(reinjectstream::ReinjectStream::new(sid)))
             },
         }
     }
@@ -324,7 +325,7 @@ mod minrtt;
 mod redundant;
 mod saecf;
 // mod preferpath;
-mod priostream;
+mod reinjectstream;
 // mod proxy;
 mod roundrobin;
 
@@ -843,6 +844,10 @@ pub enum DataToken {
     Dgram {
         ///
         id: Option<u64>,
+
+        /// Determines send order across paths. The path that has the token with the lowest send_epoch
+        /// queued next are processed first. The order among paths with the same next send_epoch is undefined.
+        epoch: usize,
     },
 }
 
@@ -871,9 +876,18 @@ impl std::fmt::Display for DataToken {
                 }
                 write!(f, "#{epoch}")?;
             },
-            DataToken::Dgram { id } => write!(f, "D{id:?}")?,
+            DataToken::Dgram { id, epoch } => write!(f, "D{id:?}#{epoch}")?,
         };
         Ok(())
+    }
+}
+
+impl DataToken {
+    pub fn epoch(&self) -> usize {
+        match self {
+            DataToken::Stream { epoch, .. } => *epoch,
+            DataToken::Dgram { epoch, .. } => *epoch,
+        }
     }
 }
 
@@ -1007,10 +1021,7 @@ impl<'a> MPConnState<'a> {
             .map(|(_, s)| s)
     }
 
-    /// Add a data token and simulate the cwnd and stream size changes.
-    pub fn push_token_and_adjust_state(
-        &mut self, pid: usize, token: DataToken,
-    ) -> Result<()> {
+    pub fn adjust_state(&mut self, pid: usize, token: &DataToken) -> Result<()> {
         match token {
             DataToken::Stream { sid, len, .. } => {
                 if sid.is_none() {
@@ -1030,12 +1041,21 @@ impl<'a> MPConnState<'a> {
                 //     return Err(Error::InvalidState);
                 // }
 
-                path.update_state_stream_token(stream, len)?;
+                path.update_state_stream_token(stream, *len)?;
                 // trace!("[Scheduler] Updated cwnd {cwnd_prev}->{}, buffered {buffered_prev}->{}, len={len:?}, max_dgram_size={}",
                 //     path.cwnd_av, stream.buffered, path.max_datagram_size);
             },
             DataToken::Dgram { .. } => todo!("need to know max MTU size and assume that this is sent or read size of dgrams into MPConnState"),
         };
+
+        Ok(())
+    }
+
+    /// Add a data token and simulate the cwnd and stream size changes.
+    pub fn push_token_and_adjust_state(
+        &mut self, pid: usize, token: DataToken,
+    ) -> Result<()> {
+        self.adjust_state(pid, &token)?;
 
         let path = self.paths.get_mut(&pid).ok_or(Error::InvalidState)?;
         path.data_queue.push_back(token);
@@ -1094,7 +1114,6 @@ pub struct MPPath<'a> {
     control_queue: VecDeque<Frame>,
     // send_control_frames: bool,
     // path_specific_control_frame_size: usize,
-
     conn: Option<Rc<&'a mut Connection>>,
 }
 
@@ -1173,11 +1192,37 @@ impl<'a> MPPath<'a> {
     }
 
     fn inflight(&self) -> impl Iterator<Item = MPInflightFrame> + '_ {
-        let sent = &self.conn.as_ref().unwrap().paths.get(self.id).unwrap().recovery.sent[Epoch::Application];
+        let sent = &self
+            .conn
+            .as_ref()
+            .unwrap()
+            .paths
+            .get(self.id)
+            .unwrap()
+            .recovery
+            .sent[Epoch::Application];
         sent.iter()
             .filter(|s| s.time_acked.is_none()) // Doesn't happen in practice anyway
             .flat_map(|s| {
-                s.frames.iter().map(move |f| MPInflightFrame { frame: f.clone(), time_sent: s.time_sent }) // todo fix
+                s.frames.iter().map(move |f| MPInflightFrame { frame: f.clone(), time_sent: s.time_sent })
+            })
+    }
+
+    fn inflight_rev(&self) -> impl Iterator<Item = MPInflightFrame> + '_ {
+        let sent = &self
+            .conn
+            .as_ref()
+            .unwrap()
+            .paths
+            .get(self.id)
+            .unwrap()
+            .recovery
+            .sent[Epoch::Application];
+        sent.iter()
+            .rev()
+            .filter(|s| s.time_acked.is_none()) // Doesn't happen in practice anyway
+            .flat_map(|s| {
+                s.frames.iter().map(move |f| MPInflightFrame { frame: f.clone(), time_sent: s.time_sent })
             })
     }
 
@@ -1304,7 +1349,7 @@ impl<'a> MPStream<'a> {
     }
 
     /// Return all byte ranges that need to be transmitted (includes retransmissions and new data)
-    pub fn ranges(&self) -> VecDeque<MPStreamRange> {
+    pub fn ranges(&self) -> impl Iterator<Item = MPStreamRange> + '_ {
         self.conn
             .as_ref()
             .unwrap()
@@ -1319,9 +1364,266 @@ impl<'a> MPStream<'a> {
                 off: b.off(),
                 len: b.len(),
             })
-            .collect()
+    }
+
+    pub fn range_set(&self) -> RangeSet {
+        let bufs = self
+            .conn
+            .as_ref()
+            .unwrap()
+            .streams
+            .get(self.id)
+            .unwrap()
+            .send
+            .data
+            .iter()
+            .filter(|b| !b.is_empty());
+        let mut set = RangeSet::new();
+        for buf in bufs {
+            set.insert(buf.off(), buf.off() + buf.len() as u64);
+        }
+        set
+    }
+
+    pub fn acked(&self) -> RangeSet {
+        let stream = self.conn.as_ref().unwrap().streams.get(self.id).unwrap();
+        let mut set = RangeSet::new();
+        for range in stream.send.acked_ranges().iter() {
+            set.insert(range.start, range.end);
+        }
+        set
+    }
+}
+
+/// An efficient set for tracking stream byte offsets using disjoint ranges.
+/// Ranges are inclusive of `start` and exclusive of `end` [start, end).
+#[derive(Debug, Clone, Default)]
+pub struct RangeSet {
+    ranges: Vec<(u64, u64)>,
+}
+
+impl RangeSet {
+    /// New empty RangeSet.
+    pub fn new() -> Self {
+        Self { ranges: Vec::new() }
+    }
+
+    /// Inserts a new byte range [start, end).
+    /// Merges with overlapping and directly adjacent ranges.
+    pub fn insert(&mut self, mut start: u64, mut end: u64) {
+        if start >= end {
+            return; // Invalid or empty range
+        }
+
+        let mut i = 0;
+        while i < self.ranges.len() {
+            let (s, e) = self.ranges[i];
+
+            // New range is completely before the current one (and not adjacent)
+            if end < s {
+                break;
+            }
+
+            // New range is completely after the current one (and not adjacent)
+            if start > e {
+                i += 1;
+                continue;
+            }
+
+            // Overlapping or adjacent: expand the bounds to merge
+            start = cmp::min(start, s);
+            end = cmp::max(end, e);
+
+            // Remove the subsumed range. We don't increment `i`
+            // so we evaluate the next element at this same index.
+            self.ranges.remove(i);
+        }
+
+        // Insert the newly merged range at the sorted position
+        self.ranges.insert(i, (start, end));
+    }
+
+    /// Checks if the exact range [start, end) is completely contained.
+    pub fn contains_range(&self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return true;
+        }
+
+        // Linear search is optimal here due to cache locality and small N.
+        // For large N, you would use binary search via `binary_search_by`.
+        for &(s, e) in &self.ranges {
+            if s <= start && e >= end {
+                return true;
+            }
+            // Since ranges are sorted, if the current start is beyond our target,
+            // we can exit early.
+            if s > start {
+                break;
+            }
+        }
+        false
+    }
+
+    /// Returns the underlying discrete ranges.
+    pub fn ranges(&self) -> &Vec<(u64, u64)> {
+        &self.ranges
     }
 }
 
 #[cfg(test)]
-mod tests {}
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_interval_set_new_is_empty() {
+        let set = RangeSet::new();
+        assert!(set.ranges.is_empty());
+    }
+
+    #[test]
+    fn test_interval_set_insert_invalid_range() {
+        let mut set = RangeSet::new();
+        set.insert(10, 10);
+        set.insert(20, 10);
+        assert!(set.ranges.is_empty(), "Invalid ranges should be ignored");
+    }
+
+    #[test]
+    fn test_interval_set_insert_disjoint_ranges() {
+        let mut set = RangeSet::new();
+        set.insert(0, 10);
+        set.insert(20, 30);
+        set.insert(40, 50);
+
+        assert_eq!(set.ranges, vec![(0, 10), (20, 30), (40, 50)]);
+    }
+
+    #[test]
+    fn test_interval_set_insert_out_of_order() {
+        let mut set = RangeSet::new();
+        set.insert(40, 50);
+        set.insert(0, 10);
+        set.insert(20, 30);
+
+        // Should automatically keep them sorted
+        assert_eq!(set.ranges, vec![(0, 10), (20, 30), (40, 50)]);
+    }
+
+    #[test]
+    fn test_interval_set_merge_adjacent_right() {
+        let mut set = RangeSet::new();
+        set.insert(0, 10);
+        set.insert(10, 20);
+        assert_eq!(set.ranges, vec![(0, 20)]);
+    }
+
+    #[test]
+    fn test_interval_set_merge_adjacent_left() {
+        let mut set = RangeSet::new();
+        set.insert(10, 20);
+        set.insert(0, 10);
+        assert_eq!(set.ranges, vec![(0, 20)]);
+    }
+
+    #[test]
+    fn test_interval_set_merge_overlapping() {
+        let mut set = RangeSet::new();
+        set.insert(0, 15);
+        set.insert(10, 20);
+        assert_eq!(set.ranges, vec![(0, 20)]);
+    }
+
+    #[test]
+    fn test_interval_set_merge_subsumed() {
+        let mut set = RangeSet::new();
+        set.insert(0, 30);
+        set.insert(10, 20); // completely inside existing
+        assert_eq!(set.ranges, vec![(0, 30)]);
+    }
+
+    #[test]
+    fn test_interval_set_merge_subsuming() {
+        let mut set = RangeSet::new();
+        set.insert(10, 20);
+        set.insert(0, 30); // completely covers existing
+        assert_eq!(set.ranges, vec![(0, 30)]);
+    }
+
+    #[test]
+    fn test_interval_set_merge_bridging_gap() {
+        let mut set = RangeSet::new();
+        set.insert(0, 10);
+        set.insert(20, 30);
+
+        // Bridge the gap exactly
+        set.insert(10, 20);
+        assert_eq!(set.ranges, vec![(0, 30)]);
+    }
+
+    #[test]
+    fn test_interval_set_merge_bridging_multiple_gaps() {
+        let mut set = RangeSet::new();
+        set.insert(0, 10);
+        set.insert(20, 30);
+        set.insert(40, 50);
+
+        // A massive range that swallows two gaps and overlaps three existing ranges
+        set.insert(5, 45);
+        assert_eq!(set.ranges, vec![(0, 50)]);
+    }
+
+    #[test]
+    fn test_interval_set_contains_range_exact() {
+        let mut set = RangeSet::new();
+        set.insert(10, 50);
+        assert!(set.contains_range(10, 50));
+    }
+
+    #[test]
+    fn test_interval_set_contains_range_subset() {
+        let mut set = RangeSet::new();
+        set.insert(10, 50);
+        assert!(set.contains_range(20, 40));
+        assert!(set.contains_range(10, 40));
+        assert!(set.contains_range(20, 50));
+    }
+
+    #[test]
+    fn test_interval_set_contains_range_invalid_query() {
+        let mut set = RangeSet::new();
+        set.insert(10, 50);
+        // By definition, an empty range check is trivially satisfied
+        assert!(set.contains_range(20, 20));
+        assert!(set.contains_range(30, 10));
+    }
+
+    #[test]
+    fn test_interval_set_contains_range_not_contained() {
+        let mut set = RangeSet::new();
+        set.insert(10, 50);
+
+        // Completely outside
+        assert!(!set.contains_range(0, 9));
+        assert!(!set.contains_range(51, 60));
+
+        // Overlapping but extending outside
+        assert!(!set.contains_range(0, 20));
+        assert!(!set.contains_range(40, 60));
+
+        // Covering entirely but extending outside
+        assert!(!set.contains_range(0, 60));
+    }
+
+    #[test]
+    fn test_interval_set_contains_range_with_gaps() {
+        let mut set = RangeSet::new();
+        set.insert(0, 10);
+        set.insert(20, 30);
+
+        // Query falls perfectly into the gap
+        assert!(!set.contains_range(10, 20));
+
+        // Query spans across a gap
+        assert!(!set.contains_range(5, 25));
+    }
+}

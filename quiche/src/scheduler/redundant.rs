@@ -76,7 +76,8 @@ impl FrameScheduler for Redundant {
         for sid in stream_ids {
             let stream = state.streams.get(&sid).unwrap();
             let mut result = Ok(());
-            for range in stream.ranges() {
+            let ranges: Vec<_> = stream.ranges().collect();
+            for range in ranges {
                 path_ids.retain(|pid| {
                     if state.paths.get(pid).unwrap().cwnd_av == 0 {
                         return false;

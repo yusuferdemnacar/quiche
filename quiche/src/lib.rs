@@ -5806,10 +5806,10 @@ impl Connection {
                             },
                         };
 
-                        let mut stream_off = off.unwrap_or(stream.send.off_front());
-                        if stream_off < stream.send.off_front() {
-                            stream_off = stream.send.off_front();
-                        }
+                        let stream_off = off.unwrap_or(stream.send.off_front());
+                        // if stream_off < stream.send.off_front() {
+                        //     stream_off = stream.send.off_front();
+                        // }
 
                         // Encode the frame.
                         //
@@ -5846,9 +5846,11 @@ impl Connection {
                         // Write stream data into the packet buffer.
                         let (len, actual_off, fin) = if off.is_some() {
                             let requested_len = len_to_write.unwrap_or(max_len);
-                            stream
+                            let res = stream
                                 .send
-                                .emit_from_off(&mut stream_payload.as_mut()[..max_len], stream_off, requested_len)?
+                                .emit_from_off(&mut stream_payload.as_mut()[..max_len], stream_off, requested_len)?;
+                            trace!("emit_from_off(buf[..{max_len}], off={stream_off}, len={requested_len}) -> len={}, off={}", res.0, res.1);
+                            res
                         } else {
                             let (len, fin) = stream
                                 .send
@@ -5873,7 +5875,7 @@ impl Connection {
                                         off: off.map(|off| off + len as u64),
                                         epoch,
                                     };
-                                    trace!("[pid={send_pid}] Consumed {len}B, requeue {token:?}");
+                                    trace!("[pid={send_pid}] Consumed {len}B from actual_off={actual_off}B, requeue {token:?}");
                                     stream_queue.push_front(token);
                                 }
                             }
