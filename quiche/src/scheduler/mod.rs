@@ -116,8 +116,10 @@ pub enum FrameSchedulerAlgo {
     ECF,
     /// The Stream-Aware ECF frame scheduler
     SAECF,
-    /// Improves the performance of a selected stream.
+    /// Reinjects a selected stream early.
     ReinjectStream(u64),
+    /// Redundantly sends frames of a selected stream.
+    RedundantStream(u64),
 }
 
 impl std::str::FromStr for FrameSchedulerAlgo {
@@ -142,6 +144,12 @@ impl std::str::FromStr for FrameSchedulerAlgo {
                     .map_err(|_| crate::Error::MultipathScheduler)?;
                 Ok(ReinjectStream(sid))
             },
+            s if s.starts_with("redundantstream-") => {
+                let (_, post) = s.split_at("redundantstream-".len());
+                let sid = u64::from_str(post)
+                    .map_err(|_| crate::Error::MultipathScheduler)?;
+                Ok(RedundantStream(sid))
+            },
             _ => Err(crate::Error::MultipathScheduler),
         }
     }
@@ -159,6 +167,7 @@ impl std::fmt::Display for FrameSchedulerAlgo {
             ECF => write!(f, "ECF"),
             SAECF => write!(f, "SA-ECF"),
             ReinjectStream(sid) => write!(f, "ReinjectStream-{sid}"),
+            RedundantStream(sid) => write!(f, "RedundantStream-{sid}"),
         }
     }
 }
@@ -293,9 +302,12 @@ impl From<FrameSchedulerAlgo> for SchedulerImpl {
             FrameSchedulerAlgo::SAECF => {
                 SchedulerImpl::Frame(Box::new(saecf::SAECF::default()))
             },
-            FrameSchedulerAlgo::ReinjectStream(sid) => {
-                SchedulerImpl::Frame(Box::new(reinjectstream::ReinjectStream::new(sid)))
-            },
+            FrameSchedulerAlgo::ReinjectStream(sid) => SchedulerImpl::Frame(
+                Box::new(reinjectstream::ReinjectStream::new(sid)),
+            ),
+            FrameSchedulerAlgo::RedundantStream(sid) => SchedulerImpl::Frame(
+                Box::new(redundantstream::RedundantStream::new(sid)),
+            ),
         }
     }
 }
@@ -325,6 +337,7 @@ mod minrtt;
 mod redundant;
 mod saecf;
 // mod preferpath;
+mod redundantstream;
 mod reinjectstream;
 // mod proxy;
 mod roundrobin;
@@ -887,6 +900,25 @@ impl DataToken {
         match self {
             DataToken::Stream { epoch, .. } => *epoch,
             DataToken::Dgram { epoch, .. } => *epoch,
+        }
+    }
+
+    pub fn set_epoch(&mut self, epoch: usize) {
+        *self = match self {
+            DataToken::Stream {
+                sid,
+                len,
+                off,
+                epoch: _epoch,
+            } => DataToken::Stream {
+                sid: *sid,
+                len: *len,
+                off: *off,
+                epoch,
+            },
+            DataToken::Dgram { id, epoch: _epoch } => {
+                DataToken::Dgram { id: *id, epoch }
+            },
         }
     }
 }

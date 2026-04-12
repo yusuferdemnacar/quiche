@@ -5073,7 +5073,11 @@ impl Connection {
         let send_epoch_pid = self.paths
             .iter()
             .filter_map(|(pid, p)|
-                p.stream_sched_buf.as_ref().and_then(|q| q.front().map(|t| 3)).map(|send_epoch| (pid, p, send_epoch))
+                p.stream_sched_buf.as_ref()
+                    .and_then(|q|
+                        q
+                        .front()
+                        .map(|t| (pid, p, t.epoch())))
             )
             .sorted_by_key(|(_, _, send_epoch)| *send_epoch)
             .next();
@@ -5711,7 +5715,7 @@ impl Connection {
                 }
 
                 match token {
-                    DataToken::Dgram { id } if send_data => {
+                    DataToken::Dgram { id, epoch } if send_data => {
                         if let Some(max_dgram_payload) = max_dgram_len {
                             let len = if let Some(id) = id {
                                 self.dgram_send_queue.peek_id_len(id)
@@ -5747,7 +5751,7 @@ impl Connection {
                                         ack_eliciting = true;
                                         in_flight = true;
                                     } else {
-                                        let frame = DataToken::Dgram { id };
+                                        let frame = DataToken::Dgram { id, epoch };
                                         warn!("Failed to push, pushing back {frame:?}");
                                         stream_queue.push_front(frame);
                                     }
@@ -5756,7 +5760,7 @@ impl Connection {
                                     debug!("Invalid dgram queued with len>max: {len} > {max_dgram_payload}");
                                     self.dgram_send_queue.pop();
                                 } else {
-                                    let frame = DataToken::Dgram { id };
+                                    let frame = DataToken::Dgram { id, epoch };
                                     trace!("Dgram does not fit, push back: {frame:?}");
                                     stream_queue.push_front(frame);
                                     break;
