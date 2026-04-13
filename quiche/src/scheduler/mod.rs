@@ -16,10 +16,17 @@ use crate::SendInfo;
 use crate::SendInstructions;
 use crate::Type;
 
+use std::cell::Cell;
+use std::cell::RefCell;
 use std::cmp;
+use std::cmp::max;
+use std::cmp::min;
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::convert::TryInto;
 use std::fmt::Debug;
+use std::fmt::Display;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::Duration;
@@ -598,7 +605,7 @@ fn get_common_control_frames(
             .pkt_num_spaces
             .spaces
             // .get_mut_or_create(epoch, space_id);
-            .get(epoch, space_id).unwrap();
+            .get(epoch, space_id)?;
 
     if !multiple_packet_number_spaces
         && pkt_space.ack_elicited
@@ -836,31 +843,58 @@ fn get_common_control_frames(
 /// used for scheduling stream data
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DataToken {
-    ///
     Stream {
         /// The stream to send.
-        sid: Option<u64>,
+        stream_id: u64,
 
-        /// If None, a single packet is filled as much data as possible from the streams.
-        /// If Some(len), `len` bytes are sent at most, potentially split over multiple consecutive packets.
-        len: Option<usize>,
+        /// If `None`, Data is emitted starting from the lowest unsent offset (including ranges
+        /// queued for retransmission).
+        /// If `Some(offset)` data is emitted starting from this offset. If the offset is already
+        /// ACKed (not buffered), data from the lowest available offset is taken, restricted by `length`:
+        /// If `Some(length)`, data is emitted until `offset` + `length`;
+        /// if `None` a single packet is sent with data starting at the lowest offset greater `offset`.
+        offset: Option<u64>,
 
-        /// If None, the lowest unsent offset will be picked.
-        off: Option<u64>,
-
-        /// Determines send order across paths. The path that has the token with the lowest send_epoch
-        /// queued next are processed first. The order among paths with the same next send_epoch is undefined.
-        epoch: usize,
+        /// If `None`, a single packet is filled with as much data as possible from the stream. Note that
+        /// this means that one can not accurately predict how many bytes from the stream will be sent
+        /// (due to MTU differences across paths, additional control frames in the packet, flow control limits).
+        /// If `Some(len)`, `len` bytes are sent at most, potentially split over multiple consecutive packets.
+        /// The token is requeued at the end of the epoch group if less than `length` bytes were emitted.
+        length: Option<u64>,
+        // /// Determines send order across paths. The path that has the token with the lowest send_epoch
+        // /// queued next are processed first. The order among paths with the same next send_epoch is undefined.
+        // epoch: usize,
     },
 
+    // Stream2 {
+    //     /// The stream to send.
+    //     stream_id: u64,
+
+    //     /// If None, a single packet is filled as much data as possible from the streams.
+    //     /// If Some(len), `len` bytes are sent at most, potentially split over multiple consecutive packets.
+    //     /// Data is emitted starting from the lowest unsent offset (including ranges queued for retransmission).
+    //     length: Option<usize>,
+    // },
+
+    // StreamRedundant {
+    //     /// The strame to send.
+    //     stream_id: u64,
+
+    //     /// Start emitting data from this offset. If the offset is already ACKed (not buffered),
+    //     /// data from the lowest available offset is taken until `offset` + `length`. if `length`
+    //     /// is None, a single packet is sent with data starting at the lowest offset greater `offset`.
+    //     offset: u64,
+
+    //     /// If None, a single packet is filled as much data as possible from the streams,
+    //     /// starting at the lowest buffered offset.
+    //     /// If Some(len), `len` bytes are sent at most, potentially split over multiple consecutive packets.
+    //     /// The token is requeued at the end of the epoch group if less than `length` bytes were emitted.
+    //     length: Option<u64>,
+    // },
     ///
     Dgram {
         ///
         id: Option<u64>,
-
-        /// Determines send order across paths. The path that has the token with the lowest send_epoch
-        /// queued next are processed first. The order among paths with the same next send_epoch is undefined.
-        epoch: usize,
     },
 }
 
@@ -868,58 +902,28 @@ impl std::fmt::Display for DataToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DataToken::Stream {
-                sid,
-                len,
-                off,
-                epoch,
+                stream_id,
+                length,
+                offset,
             } => {
-                write!(f, "S")?;
-                match sid {
-                    Some(sid) => write!(f, "{sid}"),
-                    None => write!(f, "n"),
-                }?;
-                if let Some(off) = off {
-                    write!(f, "-{off}")?;
+                write!(f, "S{stream_id}")?;
+                if let Some(offset) = offset {
+                    write!(f, "-{offset}")?;
                 }
-                if let Some(len) = len {
-                    write!(f, "+{len}")?;
+                if let Some(length) = length {
+                    if *length < 999999 {
+                        write!(f, "+{length}")?;
+                    } else {
+                        write!(f, "+Hi")?;
+                    }
                 }
-                if off.is_some() || len.is_some() {
+                if offset.is_some() || length.is_some() {
                     write!(f, "B")?;
                 }
-                write!(f, "#{epoch}")?;
             },
-            DataToken::Dgram { id, epoch } => write!(f, "D{id:?}#{epoch}")?,
+            DataToken::Dgram { id } => write!(f, "D{id:?}")?,
         };
         Ok(())
-    }
-}
-
-impl DataToken {
-    pub fn epoch(&self) -> usize {
-        match self {
-            DataToken::Stream { epoch, .. } => *epoch,
-            DataToken::Dgram { epoch, .. } => *epoch,
-        }
-    }
-
-    pub fn set_epoch(&mut self, epoch: usize) {
-        *self = match self {
-            DataToken::Stream {
-                sid,
-                len,
-                off,
-                epoch: _epoch,
-            } => DataToken::Stream {
-                sid: *sid,
-                len: *len,
-                off: *off,
-                epoch,
-            },
-            DataToken::Dgram { id, epoch: _epoch } => {
-                DataToken::Dgram { id: *id, epoch }
-            },
-        }
     }
 }
 
@@ -930,36 +934,45 @@ pub struct MPConnState<'a> {
     pub paths: BTreeMap<usize, MPPath<'a>>,
 
     /// Map contains all opened but unifinished streams (non-fin or with unacked data).
-    pub streams: BTreeMap<u64, MPStream<'a>>,
+    pub streams: BTreeMap<u64, Rc<MPStream<'a>>>,
 
-    /// The size in bytes of the common control frames that are going to be sent this round.
-    // common_control_frame_size: usize,
-    pub common_control_frames: VecDeque<Frame>,
-    // ACKS / MP_ACKS are also control frames. A scheduler might want to ack on the path where the packets
-    // have bee received.
+    /// Control frames that the scheduler needs to assign to paths, e.g., ACK_MP.
+    pub unassigned_control_frames: VecDeque<Frame>,
 
-    // conn: &'a mut Connection,
+    // TODO: datagrams queued for sending
+    // pub datagrams:
+
     // Wrapping in option to ease tests
     conn: Option<Rc<&'a mut Connection>>,
+
+    /// MAX_DATA fetched from quiche (ground truth): the maximum sum of all stream offset.
+    max_data: u64,
+    // Static. The number of bytes that can still be sent on streams until `max_data` is reached.
+    max_data_capacity: u64,
+    // max_data_available: i64,
+    // max_data_consumed: u64       // sum of highest offsets across all streams
+    // max_data_pending: u64        // bytes claimed by tokens that would advance offsets
+    // max_data_available: u64      // = max_data - max_data_consumed - max_data_pending
 }
 
 impl std::fmt::Display for MPConnState<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "ConnState")?;
         for (_, p) in self.paths.iter() {
-            write!(f, " {}", p)?;
+            write!(f, " {p}")?;
         }
         for (_, s) in self.streams.iter() {
-            write!(f, " {}", s)?;
+            write!(f, " {s}")?;
         }
-        write!(f, " cf={:?}", self.common_control_frames)
+        write!(f, " cf={:?}", self.unassigned_control_frames)
     }
 }
 
 impl<'a> MPConnState<'a> {
     /// Assemble the current state object. &mut conn needed for control frame construction
     pub fn new(conn: &'a mut super::Connection) -> MPConnState<'a> {
-        let mut paths: BTreeMap<_, _> = conn
+        let mut pid_queues: HashMap<usize, (DataTokenTree, VecDeque<Frame>)> =
+            conn
             .paths
             .iter()
             .filter(|(pid, _)| {
@@ -967,138 +980,180 @@ impl<'a> MPConnState<'a> {
                 matches!(ty, Ok(Type::Short)) || matches!(ty, Err(Error::Done))
             })
             // .filter(|(_, p)| p.active())
-            .filter_map(|(pid, path)| {
-                let dcid_seq = path.active_dcid_seq?;
-                let dcid_len = conn.ids.get_dcid(dcid_seq).ok()?.cid.len();
-
-                let next_pn = conn
-                    .pkt_num_spaces
-                    .spaces
-                    .get(Epoch::Application, dcid_seq)
-                    .ok()?
-                    .next_pkt_num;
-
-                Some((pid, MPPath::new(pid, path, dcid_len, next_pn)))
-            })
+            .map(|(pid, _)| (pid, (DataTokenTree::new(), VecDeque::new())) )
             .collect();
 
-        let mut cf = VecDeque::new();
-        for (pid, path) in paths.iter_mut() {
+        let mut unassigned_control_frames = VecDeque::new();
+        for (pid, (token_queue, control_queue)) in pid_queues.iter_mut() {
+            *token_queue  =  conn
+                .paths
+                .get_mut(*pid)
+                .unwrap()
+                .token_tree
+                .clone(); // TODO: revert to putting the token tree into an option?
+            token_queue.reset_availability();
             get_common_control_frames(
                 conn,
                 *pid,
                 packet::Type::Short,
                 Epoch::Application,
-                &mut cf,
+                &mut unassigned_control_frames,
             )
-            .unwrap();
+            .ok();
             get_path_specific_control_frames(
                 conn,
                 *pid,
                 packet::Type::Short,
-                &mut path.control_queue,
+                control_queue,
             )
             .unwrap();
-            // How do we deal with the packet header overhead?
-            // Do we already subtract that here and keep track of how much space remains in the packet?
-            let wire_len: usize = path
-                .control_queue
-                .iter()
-                .map(|frame| frame.wire_len())
-                .sum();
-            path.cwnd_av = path.cwnd_av.saturating_sub(wire_len);
         }
 
+        let max_data = conn.flow_control.max_data();
+        let max_data_capacity = max_data - conn.flow_control.consumed();
+
         let conn = Rc::new(conn);
-        for (_, path) in paths.iter_mut() {
-            path.conn = Some(conn.clone());
+
+        let mut paths = BTreeMap::new();
+        for (pid, (token_queue, control_queue)) in pid_queues {
+            let path = MPPath::new(pid, conn.clone(), token_queue, control_queue);
+            paths.insert(pid, path);
         }
 
         let streams: BTreeMap<_, _> = conn
             .streams
             .iter_streams()
-            .map(|(sid, s)| (*sid, MPStream::new(*sid, s, conn.clone())))
+            .map(|(sid, s)| (*sid, Rc::new(MPStream::new(*sid, s, conn.clone()))))
             .collect();
 
         Self {
             paths,
             streams,
-            common_control_frames: cf,
+            unassigned_control_frames,
             conn: Some(conn),
-        }
-    }
-
-    /// Iterate over all paths in a round-robin fashion.
-    pub fn next_path_roundrobin(&self, prev_pid: usize) -> Option<usize> {
-        match self.paths.range((prev_pid)..).next() {
-            Some((k, _)) => Some(*k),
-            None => self.paths.first_key_value().map(|(k, _)| *k),
+            max_data,
+            max_data_capacity,
         }
     }
 
     /// Get the stream with the highest priority.
+    #[deprecated = "replace with use of stream_prio_iter"]
     pub fn highest_prio_stream(&self) -> Option<u64> {
-        self.streams
-            .iter()
-            .filter(|(_, s)| s.buffered > 0) // TODO: consider incremental
-            .min_by_key(|(_, s)| s.urgency) // TODO: consider incremental
-            .map(|(sid, _)| *sid)
+        self.stream_prio_iter()
+            .filter(|s| s.buffered.get() > 0) // TODO: consider incremental
+            .next()
+            .map(|s| s.id)
     }
 
-    /// Get the streams in priority order.
-    pub fn stream_prio_iter(&self) -> impl Iterator<Item = &MPStream<'_>> {
+    pub fn stream_prio_iter(&self) -> impl Iterator<Item = Rc<MPStream<'_>>> {
         self.streams
             .iter()
-            .sorted_by_key(|(_, s)| s.urgency)
-            .map(|(_, s)| s)
+            .sorted_by(|(_, a), (_, b)| a.cmp(b))
+            .map(|(_, s)| s.clone())
     }
 
-    pub fn adjust_state(&mut self, pid: usize, token: &DataToken) -> Result<()> {
+    /// Get streams with buffered data in priority order.
+    pub fn stream_priority_groups(
+        &self,
+    ) -> HashMap<usize, Vec<Rc<MPStream<'a>>>> {
+        self.streams
+            .iter()
+            // .filter(|(_, s)| s.buffered.get() > 0)
+            .map(|(_, s)| (s.prio_sum(), s.clone()))
+            .into_group_map()
+    }
+
+    /// Push a data token to the back of the queue and simulate the cwnd, flow control, and stream size changes.
+    /// Returns the estimated cwnd available after this token has been processed.
+    pub fn push_back_token(
+        &mut self, pid: usize, epoch: usize, token: DataToken,
+    ) -> Result<isize> {
+        let result = self.update_state_with_token(pid, &token);
+        if result.is_ok() {
+            let path = self.paths.get_mut(&pid).ok_or(Error::InvalidState)?;
+            path.token_queue.push_back(epoch, token);
+        }
+        result
+    }
+
+    /// Push a data token to the front of the queue and simulate the cwnd, flow control, and stream size changes.
+    pub fn push_front_token(
+        &mut self, pid: usize, epoch: usize, token: DataToken,
+    ) -> Result<isize> {
+        let result = self.update_state_with_token(pid, &token);
+        if result.is_ok() {
+            let path = self.paths.get_mut(&pid).ok_or(Error::InvalidState)?;
+            path.token_queue.push_front(epoch, token);
+        }
+        result
+    }
+
+    // TODO: flow control update
+    fn update_state_with_token(
+        &mut self, pid: usize, token: &DataToken,
+    ) -> Result<isize> {
+        let path = self.paths.get_mut(&pid).ok_or(Error::InvalidState)?;
         match token {
-            DataToken::Stream { sid, len, .. } => {
-                if sid.is_none() {
-                    // The Stream token must specify the concrete stream_id
-                    return Err(Error::InvalidState);
+            DataToken::Stream {
+                stream_id,
+                length,
+                offset,
+                ..
+            } => {
+                let token_size = match length {
+                    Some(b) => *b,
+                    None => {
+                        (path.max_datagram_size - path.packet_overhead) as u64
+                    },
+                };
+                let token_size: isize =
+                    token_size.try_into().unwrap_or(isize::MAX);
+                path.cwnd_available =
+                    path.cwnd_available.saturating_sub(token_size);
+
+                let stream = self
+                    .streams
+                    .get_mut(&stream_id)
+                    .ok_or(Error::InvalidState)?;
+                if let Some((start, end)) = match (offset, length) {
+                    (None, None) => None, // estimation only since unknown length
+                    (None, Some(_length)) => None, // estimation
+                    (Some(_offset), None) => None, // length is estimation
+                    (Some(offset), Some(length)) => {
+                        Some((*offset, offset + *length as u64))
+                    },
+                } {
+                    stream
+                        .explicit_pending_ranges
+                        .borrow_mut()
+                        .insert(start, end);
                 }
-                let sid = sid.unwrap();
-                let stream = self.streams.get_mut(&sid).ok_or(Error::InvalidState)?;
-                let path  = self.paths.get_mut(&pid).ok_or(Error::InvalidState)?;
-                
-                // let cwnd_prev = path.cwnd_av;
-                // let buffered_prev = stream.buffered;
 
-                // We set cwnd_av to two packets
-                // if path.pto_count > 0 && path.data_queue.len() >= path.loss_probes {
-                //     trace!("[Scheduler] Prevent queueing token due to PTO");
-                //     return Err(Error::InvalidState);
-                // }
-
-                path.update_state_stream_token(stream, *len)?;
-                // trace!("[Scheduler] Updated cwnd {cwnd_prev}->{}, buffered {buffered_prev}->{}, len={len:?}, max_dgram_size={}",
-                //     path.cwnd_av, stream.buffered, path.max_datagram_size);
+                stream
+                    .bytes_pending
+                    .update(|b| b.saturating_add(token_size as u64));
             },
-            DataToken::Dgram { .. } => todo!("need to know max MTU size and assume that this is sent or read size of dgrams into MPConnState"),
+            DataToken::Dgram { .. } => todo!(),
         };
 
-        Ok(())
+        Ok(path.cwnd_available)
     }
 
-    /// Add a data token and simulate the cwnd and stream size changes.
-    pub fn push_token_and_adjust_state(
-        &mut self, pid: usize, token: DataToken,
-    ) -> Result<()> {
-        self.adjust_state(pid, &token)?;
-
+    /// Appends a control frame to path `pid` and returnes the updated `cwnd_available`.
+    pub fn push_control_frame(
+        &mut self, pid: usize, frame: Frame,
+    ) -> Result<isize> {
         let path = self.paths.get_mut(&pid).ok_or(Error::InvalidState)?;
-        path.data_queue.push_back(token);
-
-        Ok(())
+        let wire_len: isize = frame.wire_len().try_into().unwrap();
+        path.cwnd_available -= wire_len;
+        path.control_queue.push_back(frame);
+        Ok(path.cwnd_available)
     }
 
     /// Checks if all control frames don't count as in-flight (and against the cwnd)
     /// if they are the only frames of the packet.
     pub fn control_frames_zero_size(&self) -> bool {
-        self.common_control_frames
+        self.unassigned_control_frames
             .iter()
             .find(|frame| match frame {
                 Frame::ACK { .. }
@@ -1108,6 +1163,51 @@ impl<'a> MPConnState<'a> {
                 _ => true,
             })
             .is_none()
+    }
+
+    pub fn clear_frame_queue(&mut self) {
+        let mut unassigned_control_frames = VecDeque::new();
+        for (_, p) in self.paths.iter_mut() {
+            // Leave the path-specific control frames in the queue and move the rest back to be re-assigned
+            let mut wire_lens = 0;
+            p.control_queue.retain(|f| match f {
+                Frame::PathChallenge { .. } | Frame::PathResponse { .. } => true,
+                _ => {
+                    unassigned_control_frames.push_back(f.clone());
+                    wire_lens += f.wire_len();
+                    false
+                },
+            });
+            p.cwnd_available =
+                p.cwnd_available.saturating_add(wire_lens as isize);
+        }
+        self.unassigned_control_frames
+            .append(&mut unassigned_control_frames);
+    }
+
+    pub fn clear_token_queue(&mut self) {
+        for (_, p) in self.paths.iter_mut() {
+            p.token_queue.clear();
+            p.cwnd_available = p.cwnd_capacity as isize;
+            // TODO: subtract frame wire len
+        }
+
+        for (_, s) in self.streams.iter_mut() {
+            s.bytes_pending.set(0);
+            s.explicit_pending_ranges.borrow_mut().clear();
+        }
+    }
+
+    pub fn zero_size_control_frames(&self) -> impl Iterator<Item = &Frame> {
+        self.unassigned_control_frames
+            .iter()
+            .filter(|frame| match frame {
+                Frame::ACK { .. }
+                | Frame::ACKMP { .. }
+                | Frame::ConnectionClose { .. }
+                | Frame::ApplicationClose { .. } => true,
+                _ => false,
+            })
     }
 
     /// Persists the scheduling decisions to the QUIC state
@@ -1130,42 +1230,63 @@ impl<'a> MPConnState<'a> {
 ///
 #[derive(Clone)]
 pub struct MPPath<'a> {
+    /// The path id ("space identifier").
     id: usize,
-    dcid_len: usize,
-    next_pn: u64,
-    max_datagram_size: usize,
 
+    /// The congestion window size.
     cwnd: usize,
-    cwnd_av: usize,
+    /// The number of bytes unoccupied in the congestion window (cwnd - inflight).
+    cwnd_capacity: usize,
+    /// The smoothed RTT of the path.
     rtt: Duration,
+    /// The RTT variance of the path.
     rttvar: Duration,
+    /// The current probe timoeut (PTO) count.
     pto_count: u32,
+    /// The number of loss probes that can/should be sent on this path.
     loss_probes: usize,
 
-    data_queue: VecDeque<DataToken>,
+    /// Dynamic. The approximate congestion window after all tokens on this have been apolied.
+    /// = cwnd_capacity - (appriximate cwnd size of tokens)
+    /// This is an estimate; the overhead of packet and stream headers is not necessarily accurately calculated.
+    cwnd_available: isize,
+
+    /// The queue for data tokens. Don't push to this queue directly but use MPConnState
+    /// push_front_token/push_back_token or clear_queue.
+    token_queue: DataTokenTree,
+
+    /// The queue for token data. Use MPConnState push_control_frame or clear_control_queue.
     control_queue: VecDeque<Frame>,
-    // send_control_frames: bool,
-    // path_specific_control_frame_size: usize,
+
+    // Wrapped in Option so that Rc can be dropped before finalize() is called with the mutable conn
     conn: Option<Rc<&'a mut Connection>>,
+
+    /// Static per-packet overhead estimation
+    packet_overhead: usize,
+
+    /// The maximum datagram size used for cwnd change estimation.
+    max_datagram_size: usize,
 }
 
 impl std::fmt::Display for MPPath<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "P[{}]{{ cwnd ", self.id)?;
+        if self.cwnd_available > -99999 {
+            write!(f, "{}", self.cwnd_available)?;
+        } else {
+            write!(f, "Lo")?;
+        }
         write!(
             f,
-            "P[{}]{{ cwnd {}/{} rtt_ms={} pto={}-{}",
-            self.id,
-            self.cwnd_av,
+            "/{}/{} rtt_ms={} pto={}-{}",
+            self.cwnd_capacity,
             self.cwnd,
             self.rtt.as_millis(),
             self.pto_count,
             self.loss_probes,
         )?;
+        write!(f, " {{{}}}", self.token_queue)?;
         write!(f, " [")?;
-        for token in &self.data_queue {
-            write!(f, " {token}")?;
-        }
-        write!(f, " ] [")?;
         for token in &self.control_queue {
             write!(f, " {token:?}")?;
         }
@@ -1173,57 +1294,59 @@ impl std::fmt::Display for MPPath<'_> {
     }
 }
 
-/// Used in tests.
-impl Default for MPPath<'_> {
-    fn default() -> Self {
-        Self {
-            id: 0,
-            dcid_len: 20,
-            next_pn: 0,
-            max_datagram_size: 1500,
-            cwnd: 0,
-            cwnd_av: 0,
-            rtt: Duration::ZERO,
-            rttvar: Duration::ZERO,
-            pto_count: 0,
-            loss_probes: 0,
-            data_queue: Default::default(),
-            control_queue: Default::default(),
-            conn: None,
-        }
-    }
-}
-
 impl<'a> MPPath<'a> {
-    fn new(id: usize, path: &Path, dcid_len: usize, next_pn: u64) -> Self {
+    fn new(
+        id: usize, conn: Rc<&'a mut Connection>, token_queue: DataTokenTree,
+        control_queue: VecDeque<Frame>,
+    ) -> Self {
+        let path = conn.paths.get(id).unwrap();
+
         let max_datagram_size = path.recovery.max_datagram_size();
         let loss_probes = path.recovery.loss_probes[Epoch::Application];
-        let cwnd_av = if loss_probes > 0 {
+        let cwnd_capacity = if loss_probes > 0 {
             // Not accurate but tries to emulate space for two packets
             2 * max_datagram_size - 50
         } else {
             path.recovery.cwnd_available()
         };
+        let mut cwnd_available = cwnd_capacity.try_into().unwrap();
+
+        // Compute the static per-packet byte overhead
+        let dcid_seq = path.active_dcid_seq.unwrap();
+        let dcid_len = conn.ids.get_dcid(dcid_seq).unwrap().cid.len();
+        let next_pn = conn
+            .pkt_num_spaces
+            .spaces
+            .get(Epoch::Application, dcid_seq)
+            .map(|e| e.next_pkt_num)
+            .unwrap_or(0);
+        let pn_len = octets::varint_len(next_pn);
+        let packet_overhead = 1 + dcid_len + pn_len + 16; // 1 = header_type, 16 = aead_len
+
+        // TODO        // // How do we deal with the packet header overhead?
+        let wire_len: usize =
+            control_queue.iter().map(|frame| frame.wire_len()).sum();
+        cwnd_available -= wire_len as isize;
+
         Self {
             id,
-            dcid_len,
-            next_pn,
-            max_datagram_size,
             cwnd: path.recovery.cwnd(),
-            cwnd_av,
+            cwnd_capacity,
             rtt: path.recovery.rtt(),
             rttvar: path.recovery.rttvar(),
             pto_count: path.recovery.pto_count,
             loss_probes,
-            data_queue: Default::default(),
-            control_queue: Default::default(),
-            // send_control_frames: false,
-            // path_specific_control_frame_size: 0,
-            conn: None,
+            cwnd_available,
+            token_queue,
+            control_queue,
+            conn: Some(conn),
+            packet_overhead,
+            max_datagram_size,
         }
     }
 
-    fn inflight(&self) -> impl Iterator<Item = MPInflightFrame> + '_ {
+    /// Returns all Application epoch in-flight frames on this path, starting with the frame in-flight for the longest time.
+    pub fn inflight(&self) -> impl Iterator<Item = MPInflightFrame> + '_ {
         let sent = &self
             .conn
             .as_ref()
@@ -1240,7 +1363,8 @@ impl<'a> MPPath<'a> {
             })
     }
 
-    fn inflight_rev(&self) -> impl Iterator<Item = MPInflightFrame> + '_ {
+    /// Returns all Application epoch in-flight frames on this path, starting with the frame sent most recently.
+    pub fn inflight_rev(&self) -> impl Iterator<Item = MPInflightFrame> + '_ {
         let sent = &self
             .conn
             .as_ref()
@@ -1260,64 +1384,8 @@ impl<'a> MPPath<'a> {
 
     fn finalize(self, conn: &mut Connection) {
         let p = conn.paths.get_mut(self.id).unwrap();
-        p.stream_sched_buf = Some(self.data_queue);
+        p.token_tree = self.token_queue;
         p.frame_sched_buf = Some(self.control_queue);
-    }
-
-    /// TODO: take stream flow control limit into account
-    fn update_state_stream_token(
-        &mut self, stream: &mut MPStream, len: Option<usize>,
-    ) -> Result<()> {
-        let mut left = std::cmp::min(
-            len.unwrap_or(stream.buffered as usize),
-            stream.buffered as usize,
-        );
-
-        while left > 0 && self.cwnd_av > 0 {
-            let overhead = self.stream_overhead(&stream);
-
-            self.next_pn += 1;
-
-            // We assume that the packet is completely filled by the stream frame
-            let datagram_size = if left > self.max_datagram_size - overhead {
-                self.max_datagram_size
-            } else {
-                left + overhead
-            };
-            self.cwnd_av = self.cwnd_av.saturating_sub(datagram_size);
-
-            let stream_payload_len =
-                std::cmp::min(self.max_datagram_size - overhead, left);
-            left = left.saturating_sub(stream_payload_len);
-
-            stream.buffered =
-                stream.buffered.saturating_sub(stream_payload_len as u64);
-            stream.lowest_offset += stream_payload_len as u64; // Only an approximation: the lowest offset could be because of a retransmission
-
-            if len.is_none() {
-                // Only a single packet will be generated
-                break;
-            }
-        }
-
-        Ok(())
-    }
-
-    fn stream_overhead(&self, stream: &MPStream) -> usize {
-        let pn_len = octets::varint_len(self.next_pn);
-        let quic_hdr_len: usize = 1 + // header type
-            self.dcid_len +
-            pn_len;
-
-        // Potential source of error
-        let frame_hdr_len = 1 + // frame type
-            octets::varint_len(stream.id) + // stream_id
-            octets::varint_len(stream.lowest_offset) + // offset
-            2; // length, always encode as 2-byte varint
-
-        let aead_len = 16;
-
-        quic_hdr_len + frame_hdr_len + aead_len
     }
 }
 
@@ -1330,38 +1398,47 @@ struct MPInflightFrame {
 #[derive(Clone)]
 pub struct MPStream<'a> {
     id: u64,
-    buffered: u64,
-    lowest_offset: u64,
+
+    /// Number of bytes that are queued for sending (retransmissions + unsent data)
+    buffered: Cell<u64>,
+
+    /// Dynamic. Bytes covered by queued tokens: these can be covering retransmissions, reinjections (redundant data), and unsent data.
+    bytes_pending: Cell<u64>,
+
+    /// The stream offset limit set by flow control.
+    max_stream_data: u64,
+
+    /// Priority of the stream
     urgency: u8,
-    #[allow(dead_code)]
     incremental: bool,
 
-    // Using Option to ease testing
-    conn: Option<Rc<&'a mut Connection>>,
+    /// Using Option to ease testing
+    conn: Rc<&'a mut Connection>,
+
+    /// Byte ranges that need to be sent (either as retransmissions after loss or unsent).
+    ranges: RangeSet,
+
+    /// Dynamic. Byte ranges covered by queued tokens that have offset and length specified.
+    /// The covered ranges of all other tokens can only be estimated.
+    explicit_pending_ranges: RefCell<RangeSet>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 ///
 pub struct MPStreamRange {
     off: u64,
-    len: usize,
+    len: u64,
 }
 
 impl std::fmt::Display for MPStream<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "S[{}]{{ {}B }}", self.id, self.buffered)
-    }
-}
+        write!(f, "S[{}]{{ {}-", self.id, self.buffered.get())?;
 
-impl Default for MPStream<'_> {
-    fn default() -> Self {
-        Self {
-            id: 0,
-            buffered: 0,
-            lowest_offset: 0,
-            urgency: 127,
-            incremental: true,
-            conn: None,
+        let bytes_pending = self.bytes_pending.get();
+        if bytes_pending < 999999 {
+            write!(f, "{}B }}", self.bytes_pending.get())
+        } else {
+            write!(f, "HiB }}")
         }
     }
 }
@@ -1372,19 +1449,23 @@ impl<'a> MPStream<'a> {
     ) -> MPStream<'a> {
         Self {
             id,
-            buffered: stream.send.len(),
-            lowest_offset: stream.send.off_front(),
+            buffered: Cell::new(stream.send.len()),
+            bytes_pending: Cell::new(stream.send.len()),
+            max_stream_data: stream.send.max_off(),
             urgency: stream.urgency,
             incremental: stream.incremental,
-            conn: Some(conn),
+            conn,
+            ranges: Default::default(),
+            explicit_pending_ranges: Default::default(),
         }
     }
 
     /// Return all byte ranges that need to be transmitted (includes retransmissions and new data)
+    /// TODO: migrate to range_set
+    #[deprecated = "use range_set()"]
     pub fn ranges(&self) -> impl Iterator<Item = MPStreamRange> + '_ {
         self.conn
             .as_ref()
-            .unwrap()
             .streams
             .get(self.id)
             .unwrap()
@@ -1394,15 +1475,15 @@ impl<'a> MPStream<'a> {
             .filter(|b| !b.is_empty())
             .map(|b| MPStreamRange {
                 off: b.off(),
-                len: b.len(),
+                len: b.len() as u64,
             })
     }
 
+    /// TODO: memorize result
     pub fn range_set(&self) -> RangeSet {
         let bufs = self
             .conn
             .as_ref()
-            .unwrap()
             .streams
             .get(self.id)
             .unwrap()
@@ -1418,12 +1499,136 @@ impl<'a> MPStream<'a> {
     }
 
     pub fn acked(&self) -> RangeSet {
-        let stream = self.conn.as_ref().unwrap().streams.get(self.id).unwrap();
+        let stream = self.conn.as_ref().streams.get(self.id).unwrap();
         let mut set = RangeSet::new();
         for range in stream.send.acked_ranges().iter() {
             set.insert(range.start, range.end);
         }
         set
+    }
+
+    // Expresses the priority of this stream as a number where lower numbers correspond to higher precedence
+    fn prio_sum(&self) -> usize {
+        self.urgency as usize * 2 + self.incremental as usize
+    }
+}
+
+/// The smaller MPStream has the higher precedence (priority):
+/// Smaller urgency -> higher precedence
+/// incremental streams -> higher precedence
+/// smaller round-robin -> higher precedence
+impl Ord for MPStream<'_> {
+    fn cmp(&self, other: &Self) -> cmp::Ordering {
+        self.urgency
+            .cmp(&other.urgency)
+            .then(self.incremental.cmp(&other.incremental).reverse())
+    }
+}
+
+impl PartialOrd for MPStream<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for MPStream<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.urgency == other.urgency && self.incremental == other.incremental
+    }
+}
+
+impl Eq for MPStream<'_> {}
+
+#[derive(Debug, Clone)]
+/// Maps from send_epoch to list of DataTokens.
+/// Each data token has bool that indicates if more data can be generated from that token this round.
+/// Invariant: Either all items of an epoch are non-available or the first item is available.
+pub struct DataTokenTree {
+    tree: BTreeMap<usize, VecDeque<(bool, DataToken)>>,
+    available: bool,
+}
+
+impl Display for DataTokenTree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, (epoch, tokens)) in self.tree.iter().enumerate() {
+            if i > 0 {
+                write!(f, " ")?;
+            }
+            write!(f, "{epoch}:[")?;
+            for (j, (_, token)) in tokens.iter().enumerate() {
+                if j > 0 {
+                    write!(f, " ")?;
+                }
+                write!(f, "{token}")?;
+            }
+            write!(f, "]")?;
+        }
+        Ok(())
+    }
+}
+
+impl DataTokenTree {
+    pub fn new() -> Self {
+        Self {
+            tree: Default::default(),
+            available: true,
+        }
+    }
+
+    pub fn push_back(&mut self, epoch: usize, token: DataToken) {
+        let tokens = self.tree.entry(epoch).or_default();
+        tokens.push_back((true, token));
+    }
+
+    pub fn push_front(&mut self, epoch: usize, token: DataToken) {
+        let tokens = self.tree.entry(epoch).or_default();
+        tokens.push_front((true, token));
+    }
+
+    pub fn push_unavailable(&mut self, epoch: usize, token: DataToken) {
+        let tokens = self.tree.entry(epoch).or_default();
+        tokens.push_back((false, token));
+    }
+
+    pub fn set_unavailable(&mut self) {
+        self.available = false;
+    }
+
+    fn reset_availability(&mut self) {
+        self.available = true;
+        for (_, tokens) in self.tree.iter_mut() {
+            for (available, _) in tokens.iter_mut() {
+                *available = true;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.tree.clear();
+    }
+
+    pub fn smallest_available_epoch(&self) -> Option<usize> {
+        if !self.available {
+            return None;
+        }
+
+        self.tree
+            .iter()
+            .find(|(_, tokens)| {
+                tokens.iter().find(|(available, _)| *available).is_some()
+            })
+            .map(|(epoch, _)| *epoch)
+    }
+
+    pub fn pop_front(&mut self) -> Option<(usize, DataToken)> {
+        for (epoch, tokens) in self.tree.iter_mut() {
+            if let Some(pos) = tokens.iter().position(|(available, _)| *available) {
+                let (available, token) = tokens.remove(pos).unwrap();
+                assert!(available);
+                return Some((*epoch, token));
+            }
+        }
+        None
     }
 }
 
@@ -1438,6 +1643,10 @@ impl RangeSet {
     /// New empty RangeSet.
     pub fn new() -> Self {
         Self { ranges: Vec::new() }
+    }
+
+    pub fn clear(&mut self) {
+        self.ranges.clear()
     }
 
     /// Inserts a new byte range [start, end).
@@ -1500,7 +1709,90 @@ impl RangeSet {
     pub fn ranges(&self) -> &Vec<(u64, u64)> {
         &self.ranges
     }
+
+    /// Returns a new `RangeSet` containing all ranges of `self` that are not in `other`.
+    /// Also known as the set difference (A - B).
+    pub fn subtract(&self, other: &Self) -> Self {
+        let mut result = Vec::new();
+        let mut i = 0;
+        let mut j = 0;
+
+        let a_ranges = &self.ranges;
+        let b_ranges = &other.ranges;
+
+        // If self is empty, the difference is also empty
+        if a_ranges.is_empty() {
+            return Self::new();
+        }
+
+        let mut current_a = a_ranges[0];
+
+        while i < a_ranges.len() && j < b_ranges.len() {
+            let b = b_ranges[j];
+
+            // 1. `b` is completely before `current_a` -> Skip `b`
+            if b.1 <= current_a.0 {
+                j += 1;
+            }
+            // 2. `b` is completely after `current_a` -> `current_a` is safe to keep
+            else if b.0 >= current_a.1 {
+                result.push(current_a);
+                i += 1;
+                if i < a_ranges.len() {
+                    current_a = a_ranges[i];
+                }
+            }
+            // 3. There is an overlap between `current_a` and `b`
+            else {
+                // If `current_a` has a safe prefix before `b` starts, save it
+                if current_a.0 < b.0 {
+                    result.push((current_a.0, b.0));
+                }
+
+                // Push the start of `current_a` past the end of `b`
+                current_a.0 = cmp::max(current_a.0, b.1);
+
+                // Check if `current_a` has been completely consumed by `b`
+                if current_a.0 >= current_a.1 {
+                    i += 1; // Move to the next range in A
+                    if i < a_ranges.len() {
+                        current_a = a_ranges[i];
+                    }
+                } else {
+                    // `current_a` still has a remainder, meaning `b` is fully consumed
+                    j += 1; // Move to the next range in B
+                }
+            }
+        }
+
+        // Push any remaining valid segment of the current `a`
+        if i < a_ranges.len() && current_a.0 < current_a.1 {
+            result.push(current_a);
+            i += 1;
+        }
+
+        // Push all remaining ranges from `a_ranges` that had no more `b_ranges` to check against
+        while i < a_ranges.len() {
+            result.push(a_ranges[i]);
+            i += 1;
+        }
+
+        Self { ranges: result }
+    }
 }
+
+// /// Specifies the order in which paths are processed while generating packets from a scheduling decision.
+// pub enum DrainOrder {
+//     /// Send packets on this path until Err::Done is returned.
+//     Path(u64),
+//     /// Send the next packet on these paths.
+//     Sequential(Vec<DrainOrder>),
+//     /// Send the next packets on these paths in round-robin fashion.
+//     Interleave(Vec<DrainOrder>),
+// }
+
+// /// TODO
+// pub struct DrainOrderProcessor {}
 
 #[cfg(test)]
 mod tests {
@@ -1657,5 +1949,126 @@ mod tests {
 
         // Query spans across a gap
         assert!(!set.contains_range(5, 25));
+    }
+
+    // Helper function to create a RangeSet from a list of tuples
+    fn build_set(ranges: &[(u64, u64)]) -> RangeSet {
+        let mut set = RangeSet::new();
+        for &(start, end) in ranges {
+            set.insert(start, end);
+        }
+        set
+    }
+
+    #[test]
+    fn test_subtract_empty_sets() {
+        let empty_a = RangeSet::new();
+        let empty_b = RangeSet::new();
+        let non_empty = build_set(&[(10, 20)]);
+
+        // Empty - Empty = Empty
+        assert_eq!(empty_a.subtract(&empty_b).ranges(), &vec![]);
+
+        // Empty - NonEmpty = Empty
+        assert_eq!(empty_a.subtract(&non_empty).ranges(), &vec![]);
+
+        // NonEmpty - Empty = NonEmpty
+        assert_eq!(non_empty.subtract(&empty_b).ranges(), &vec![(10, 20)]);
+    }
+
+    #[test]
+    fn test_subtract_disjoint_ranges() {
+        let a = build_set(&[(10, 20)]);
+
+        // B is completely before A
+        let b_before = build_set(&[(0, 5)]);
+        assert_eq!(a.subtract(&b_before).ranges(), &vec![(10, 20)]);
+
+        // B is completely after A
+        let b_after = build_set(&[(30, 40)]);
+        assert_eq!(a.subtract(&b_after).ranges(), &vec![(10, 20)]);
+    }
+
+    #[test]
+    fn test_subtract_exact_match() {
+        let a = build_set(&[(10, 20), (30, 40)]);
+        let b = build_set(&[(10, 20), (30, 40)]);
+
+        // A - A = Empty
+        assert_eq!(a.subtract(&b).ranges(), &vec![]);
+    }
+
+    #[test]
+    fn test_subtract_partial_overlap() {
+        let a = build_set(&[(10, 30)]);
+
+        // B overlaps the front of A
+        let b_front = build_set(&[(5, 15)]);
+        assert_eq!(a.subtract(&b_front).ranges(), &vec![(15, 30)]);
+
+        // B overlaps the back of A
+        let b_back = build_set(&[(25, 35)]);
+        assert_eq!(a.subtract(&b_back).ranges(), &vec![(10, 25)]);
+    }
+
+    #[test]
+    fn test_subtract_total_containment() {
+        let a = build_set(&[(10, 30)]);
+
+        // B completely engulfs A
+        let b_larger = build_set(&[(5, 35)]);
+        assert_eq!(a.subtract(&b_larger).ranges(), &vec![]);
+
+        // A and B share boundaries
+        let b_exact_bounds = build_set(&[(10, 30)]);
+        assert_eq!(a.subtract(&b_exact_bounds).ranges(), &vec![]);
+    }
+
+    #[test]
+    fn test_subtract_splitting() {
+        let a = build_set(&[(10, 40)]);
+
+        // B is completely inside A, splitting A into two parts
+        let b_inside = build_set(&[(20, 30)]);
+        assert_eq!(a.subtract(&b_inside).ranges(), &vec![(10, 20), (30, 40)]);
+    }
+
+    #[test]
+    fn test_subtract_multiple_splits() {
+        let a = build_set(&[(0, 100)]);
+
+        // B punches multiple holes in A
+        let b = build_set(&[(10, 20), (30, 40), (60, 80)]);
+        assert_eq!(
+            a.subtract(&b).ranges(),
+            &vec![(0, 10), (20, 30), (40, 60), (80, 100)]
+        );
+    }
+
+    #[test]
+    fn test_subtract_complex_interleaved() {
+        let a = build_set(&[(0, 10), (20, 30), (40, 50)]);
+
+        // B overlaps the back of the first, completely swallows the second,
+        // and overlaps the front of the third.
+        let b = build_set(&[(5, 25), (28, 45)]);
+
+        assert_eq!(
+            a.subtract(&b).ranges(),
+            &vec![
+                (0, 5),   // Remainder of the first range
+                (25, 28), // Remainder of the second range (between the two B ranges)
+                (45, 50)  // Remainder of the third range
+            ]
+        );
+    }
+
+    #[test]
+    fn test_subtract_b_exhausted_early() {
+        let a = build_set(&[(10, 20), (30, 40), (50, 60)]);
+        let b = build_set(&[(15, 35)]);
+
+        // B should alter the first two ranges, and the third should be appended as-is
+        assert_eq!(a.subtract(&b).ranges(), &vec![(10, 15), (35, 40), (50, 60)]);
     }
 }

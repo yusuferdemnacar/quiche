@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, time::Duration};
+use std::{collections::HashSet, net::SocketAddr, time::Duration};
 
 use itertools::Itertools;
 
@@ -11,7 +11,9 @@ const IDLE_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
 const DUP_ACK: bool = false;
 
 #[derive(Debug, Default)]
-pub struct MinRTT {}
+pub struct MinRTT {
+    known_streams: HashSet<u64>,
+}
 
 impl super::PacketScheduler for MinRTT {
     fn get_best_path(
@@ -131,91 +133,184 @@ fn packet_get_best_path(conn: &Connection) -> Option<(usize, &Path)> {
     }
 }
 
+// TODO: reenable datagram support
 impl super::FrameScheduler for MinRTT {
     fn schedule(&mut self, state: &mut super::MPConnState) -> crate::Result<()> {
-        // let mut ordered_paths: Vec<(usize, usize, Duration)> = state
-        let mut ordered_paths: Vec<_> = state
+        let ordered_pids: Vec<_> = state
             .paths
-            .iter_mut()
+            .iter()
             .sorted_by_key(|(_, p)| p.rtt)
+            .map(|(pid, p)| (*pid, p.cwnd_available > 0))
             .collect();
 
-        if ordered_paths.is_empty() {
+        if ordered_pids.is_empty() {
             return Err(Error::Done);
         }
 
-        // Schedule control frames on the fastest path
-        ordered_paths
-            .first_mut()
-            .unwrap()
-            .1
-            .control_queue
-            .append(&mut state.common_control_frames);
+        // Schedule control frames on the fastest path that has cwnd available (or on the fastest path)
+        let no_path_has_cwnd =
+            ordered_pids.iter().find(|(_, cwnd_av)| *cwnd_av).is_none();
+        for (pid, cwnd_av) in ordered_pids.iter() {
+            // Send the control frames on the path with free cwnd or one the fastest path.
+            if *cwnd_av || no_path_has_cwnd {
+                state
+                    .paths
+                    .get_mut(pid)
+                    .unwrap()
+                    .control_queue
+                    .append(&mut state.unassigned_control_frames);
+                break;
+            }
+        }
+
+        let stream_ids: HashSet<_> = state.streams.keys().copied().collect();
+        if self.known_streams.is_superset(&stream_ids) {
+            // no new stream, nothing more to do
+            return Ok(())
+        }
+
+        // let new_stream = stream_ids
+        trace!("MinRTT: recalculate schedule");
+
+        state.clear_token_queue();
 
         let mut epoch = 0;
-        for (_, path) in ordered_paths.iter_mut() {
-            if path.cwnd_av == 0 {
-                continue;
+        for (pid, cwnd_av) in ordered_pids.iter() {
+            // Send the control frames on the path with free cwnd or one the fastest path.
+            if *cwnd_av || no_path_has_cwnd {
+                state
+                    .paths
+                    .get_mut(pid)
+                    .unwrap()
+                    .control_queue
+                    .append(&mut state.unassigned_control_frames);
             }
-            // TODO: reenable datagram support
 
-            // Send as much data as possible from the highest-priority streams
-            // on the paths in increasing order of RTT
-            let token = DataToken::Stream {
-                sid: None,
-                off: None,
-                len: Some(usize::MAX),
-                epoch,
-            };
-
-            path.data_queue.push_back(token);
-            epoch += 1;
+            // TODO: improve stream_priority_groups
+            // the streams within one priority group must be "shuffled" to send on streams first that
+            // have not beeen serviced much
+            for (_, streams) in state.stream_priority_groups() {
+                epoch += 1;
+                for stream in streams.iter() {
+                    let token = DataToken::Stream {
+                        stream_id: stream.id,
+                        offset: None,
+                        length: Some(u64::MAX), // Send until the stream is finished
+                    };
+                    // Returns new estimated cwnd
+                    state.push_back_token(*pid, epoch, token)?;
+                    self.known_streams.insert(stream.id);
+                }
+            }
         }
 
         Ok(())
     }
+
+    // fn schedule(&mut self, state: &mut super::MPConnState) -> crate::Result<()> {
+    //     // MinRTT derives a new decision each round
+    //     state.clear_queues();
+
+    //     let ordered_pids: Vec<_> = state
+    //         .paths
+    //         .iter()
+    //         .sorted_by_key(|(_, p)| p.rtt)
+    //         .map(|(pid, p)| (*pid, p.cwnd_available > 0))
+    //         .collect();
+
+    //     if ordered_pids.is_empty() {
+    //         return Err(Error::Done);
+    //     }
+
+    //     let no_path_has_cwnd =
+    //         ordered_pids.iter().find(|(_, cwnd_av)| *cwnd_av).is_none();
+
+    //     let mut epoch = 0;
+    //     'paths: for (pid, cwnd_av) in ordered_pids.iter() {
+    //         epoch += 1;
+
+    //         // Send the control frames on the path with free cwnd or one the fastest path.
+    //         if *cwnd_av || no_path_has_cwnd {
+    //             state
+    //                 .paths
+    //                 .get_mut(pid)
+    //                 .unwrap()
+    //                 .control_queue
+    //                 .append(&mut state.unassigned_control_frames);
+    //         }
+
+    //         // TODO: improve stream_priority_groups
+    //         // the streams within one priority group must be "shuffled" to send on streams first that
+    //         // have not beeen serviced much
+    //         for (_, streams) in state.stream_priority_groups() {
+    //             let mut stop_sending = false;
+    //             while !stop_sending {
+    //                 for stream in streams.iter() {
+    //                     stop_sending &= stream.buffered.get() == 0; // TODO: check flow control constraint
+    //                     if !stop_sending {
+    //                         let token = DataToken::Stream {
+    //                             stream_id: stream.id,
+    //                             offset: None,
+    //                             length: None, // Send one packet of data from this stream
+    //                             epoch,
+    //                         };
+    //                         // Returns new estimated cwnd
+    //                         if state.push_back_token(*pid, token)? <= 0 {
+    //                             continue 'paths;
+    //                         }
+    //                     }
+    //                 }
+    //             }
+    //         }
+    //     }
+
+    //     Ok(())
+    // }
 }
 
 impl super::SimulatedPacketScheduler for MinRTT {
     fn next_path(
         &mut self, state: &mut super::MPConnState, epoch: usize,
     ) -> crate::Result<(usize, DataToken)> {
-        let sid = state.highest_prio_stream();
+        todo!()
+        //     let stream_id = state.highest_prio_stream();
 
-        let control_frames_zero_size = state.control_frames_zero_size();
+        //     let control_frames_zero_size = state.control_frames_zero_size();
 
-        if let Some((pid, path)) = state
-            .paths
-            .iter_mut()
-            .filter(|(_, p)| p.cwnd_av > 0)
-            .min_by(|(_, a), (_, b)| a.rtt.partial_cmp(&b.rtt).unwrap())
-        {
-            // Send all control frames on the fastest path
-            path.control_queue.append(&mut state.common_control_frames);
+        //     if let Some((pid, path)) = state
+        //         .paths
+        //         .iter_mut()
+        //         .filter(|(_, p)| p.cwnd_available > 0)
+        //         .min_by(|(_, a), (_, b)| a.rtt.partial_cmp(&b.rtt).unwrap())
+        //     {
+        //         // Send all control frames on the fastest path
+        //         path.control_queue
+        //             .append(&mut state.unassigned_control_frames);
 
-            if let Some(sid) = sid {
-                let token = DataToken::Stream {
-                    sid: Some(sid),
-                    len: Some(path.cwnd_av),
-                    off: None,
-                    epoch,
-                };
-                Ok((*pid, token))
-            } else {
-                Err(Error::Done)
-            }
-        } else if let Some((_, path)) = state
-            .paths
-            .iter_mut()
-            .min_by(|(_, a), (_, b)| a.rtt.partial_cmp(&b.rtt).unwrap())
-        {
-            if control_frames_zero_size {
-                path.control_queue.append(&mut state.common_control_frames);
-            }
+        //         if let Some(stream_id) = stream_id {
+        //             let token = DataToken::Stream {
+        //                 stream_id,
+        //                 length: Some(path.cwnd_available as usize),
+        //                 offset: None,
+        //                 epoch,
+        //             };
+        //             Ok((*pid, token))
+        //         } else {
+        //             Err(Error::Done)
+        //         }
+        //     } else if let Some((_, path)) = state
+        //         .paths
+        //         .iter_mut()
+        //         .min_by(|(_, a), (_, b)| a.rtt.partial_cmp(&b.rtt).unwrap())
+        //     {
+        //         if control_frames_zero_size {
+        //             path.control_queue
+        //                 .append(&mut state.unassigned_control_frames);
+        //         }
 
-            Err(Error::Done)
-        } else {
-            Err(Error::Done)
-        }
+        //         Err(Error::Done)
+        //     } else {
+        //         Err(Error::Done)
+        //     }
     }
 }

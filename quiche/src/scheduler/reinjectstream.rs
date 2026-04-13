@@ -26,7 +26,7 @@ pub struct ReinjectStream {
 struct InflightFrame {
     check_time: Instant,
     off: u64,
-    len: usize,
+    len: u64,
 }
 
 impl Ord for InflightFrame {
@@ -101,7 +101,7 @@ impl super::FrameScheduler for ReinjectStream {
                                 InflightFrame {
                                     check_time,
                                     off: *offset,
-                                    len: *length,
+                                    len: *length as u64,
                                 },
                             ))
                         },
@@ -153,26 +153,19 @@ impl super::FrameScheduler for ReinjectStream {
                     let path_sent = self.path_sent.entry(*pid).or_default();
                     let contains =
                         path_sent.contains_range(off, off + len as u64);
-                    let cwnd_av = state.paths.get(pid).unwrap().cwnd_av > len;
+                    let cwnd_av =
+                        state.paths.get(pid).unwrap().cwnd_capacity as u64 > len;
                     if !contains && cwnd_av {
                         // Immediately mark as sent on this path to avoid multiple reinjections
                         // of the same range before it actually becomes in-flight.
                         path_sent.insert(off, off + len as u64);
 
                         let token = DataToken::Stream {
-                            sid: Some(target_stream_id),
-                            len: Some(len),
-                            off: Some(off),
-                            epoch: 0,
+                            stream_id: target_stream_id,
+                            length: Some(len),
+                            offset: Some(off),
                         };
-                        // TODO: prepend token
-                        state.adjust_state(*pid, &token).unwrap();
-                        state
-                            .paths
-                            .get_mut(pid)
-                            .unwrap()
-                            .data_queue
-                            .push_front(token);
+                        state.push_front_token(*pid, 0, token).unwrap();
                         trace!("ReinjectStream-{target_stream_id}: do reinject {off}+{len}B on P{pid}, acked={:?}", acked.ranges());
                         should_be_retried = false;
                         break;
@@ -294,7 +287,7 @@ mod tests {
             p.rtt = std::time::Duration::from_millis(100);
             p.rttvar = std::time::Duration::from_millis(0);
             if p.id == 1 {
-                p.cwnd_av = 1000;
+                p.cwnd_capacity = 1000;
             }
         }
 
@@ -315,18 +308,22 @@ mod tests {
         );
 
         // Path 1 should have a token in its data_queue
-        let p1_state = state.paths.get(&1).unwrap();
-        assert_eq!(p1_state.data_queue.len(), 1);
-        match p1_state.data_queue.front() {
-            Some(crate::scheduler::DataToken::Stream {
-                sid, off, len, ..
-            }) => {
-                assert_eq!(*sid, Some(stream_id));
-                assert_eq!(*off, Some(0));
-                assert_eq!(*len, Some(5));
-            },
-            _ => panic!("Expected Stream token"),
-        }
+        todo!()
+        // let p1_state = state.paths.get(&1).unwrap();
+        // assert_eq!(p1_state.token_queue.len(), 1);
+        // match p1_state.token_queue.front() {
+        //     Some(crate::scheduler::DataToken::Stream {
+        //         stream_id: sid,
+        //         offset: off,
+        //         length: len,
+        //         ..
+        //     }) => {
+        //         assert_eq!(*sid, stream_id);
+        //         assert_eq!(*off, Some(0));
+        //         assert_eq!(*len, Some(5));
+        //     },
+        //     _ => panic!("Expected Stream token"),
+        // }
     }
 
     #[test]
@@ -369,12 +366,13 @@ mod tests {
 
         // Wheel should be empty, and NO token should be in any data_queue
         assert_eq!(scheduler.inflight.len(), 0);
-        for p in state.paths.values() {
-            assert!(
-                p.data_queue.is_empty(),
-                "Path {} data_queue should be empty",
-                p.id
-            );
-        }
+        todo!()
+        // for p in state.paths.values() {
+        //     assert!(
+        //         p.token_queue.is_empty(),
+        //         "Path {} data_queue should be empty",
+        //         p.id
+        //     );
+        // }
     }
 }

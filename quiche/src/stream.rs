@@ -1456,7 +1456,7 @@ impl SendBuf {
     ///   `out` (may differ from `off` when case 1 applies),
     /// - `bool`: `true` if the emitted range ends exactly at the stream's
     ///   final offset (i.e., carries the fin bit).
-    pub fn emit_from_off(&mut self, out: &mut [u8], off: u64, len: usize) -> Result<(usize, u64, bool)> {
+    pub fn emit_from_off(&mut self, out: &mut [u8], off: u64, len: u64) -> Result<(usize, u64, bool)> {
         // Clamp the requested offset to the earliest offset still physically
         // held in the send buffer. Data before that has been acked and
         // dropped, and can no longer be retransmitted. Data between
@@ -1469,7 +1469,7 @@ impl SendBuf {
             .map(|b| b.off)
             .unwrap_or(self.off);
         let actual_off = cmp::max(off, earliest_off);
-        let requested_end = off + len as u64;
+        let requested_end = off + len;
 
         let mut next_off = actual_off;
         let end_off = cmp::min(requested_end, self.off);
@@ -3770,7 +3770,7 @@ mod tests {
 
         let o1 = sbuf_1.emit(&mut out_1[off..]).unwrap();
         let out_2_len = out_2[off..].len();
-        let o2 = sbuf_2.emit_from_off(&mut out_2[off..], off as u64, out_2_len).unwrap();
+        let o2 = sbuf_2.emit_from_off(&mut out_2[off..], off as u64, out_2_len as u64).unwrap();
 
         assert_eq!(out_1, out_2);
         assert_eq!(o1, (o2.0, o2.2));
@@ -3814,7 +3814,7 @@ mod tests {
         let dup_len = 10;
         assert!(dup_off + dup_len < off);
 
-        let dup = match sbuf_2.emit_from_off(&mut out_2[dup_off..dup_off+dup_len], dup_off as u64, dup_len) {
+        let dup = match sbuf_2.emit_from_off(&mut out_2[dup_off..dup_off+dup_len], dup_off as u64, dup_len as u64) {
             Ok(v) => v,
             Err(_) => panic!("emit_from_off provided an error!"),
         };
@@ -3865,7 +3865,7 @@ mod tests {
         let second_off = off + 30;
         let lower_off = off -5;
         let _ = sbuf_1.emit(&mut out_1[off..second_off]);
-        let _ = sbuf_2.emit_from_off(&mut out_2[lower_off..second_off], lower_off as u64, second_off - lower_off);
+        let _ = sbuf_2.emit_from_off(&mut out_2[lower_off..second_off], lower_off as u64, (second_off - lower_off) as u64);
 
         assert_eq!(out_1, out_2);
         assert_eq!(sbuf_1.pos, sbuf_2.pos);
@@ -3928,7 +3928,7 @@ mod tests {
 
         let emit_off = 123;
         let emit_off_len = 33;
-        let _ = sbuf_2.emit_from_off(&mut out_2[emit_off..emit_off+emit_off_len], emit_off as u64, emit_off_len);
+        let _ = sbuf_2.emit_from_off(&mut out_2[emit_off..emit_off+emit_off_len], emit_off as u64, emit_off_len as u64);
 
 
         let o1 = sbuf_1.emit(&mut out_1[off..]);
@@ -3974,10 +3974,10 @@ mod tests {
 
         let emit_off = 123;
         let emit_off_len = 33;
-        let _ = sbuf_2.emit_from_off(&mut out_2[emit_off..emit_off+emit_off_len], emit_off as u64, emit_off_len);
+        let _ = sbuf_2.emit_from_off(&mut out_2[emit_off..emit_off+emit_off_len], emit_off as u64, emit_off_len as u64);
 
         let _ = sbuf_1.emit(&mut out_1[off..emit_off+emit_off_len]);
-        let _ = sbuf_2.emit_from_off(&mut out_2[off..emit_off+1], off as u64, emit_off + 1 - off);
+        let _ = sbuf_2.emit_from_off(&mut out_2[off..emit_off+1], off as u64, (emit_off + 1 - off) as u64);
 
 
         let _ = sbuf_1.emit(&mut out_1[emit_off+emit_off_len..]);

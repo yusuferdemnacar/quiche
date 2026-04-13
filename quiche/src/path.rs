@@ -89,7 +89,7 @@ impl PathValidationState {
 
 /// The different usage states of the path.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum PathState {
+pub(crate) enum PathState {
     /// The path only sends probing packets.
     Unused,
     /// The path can send non-probing packets.
@@ -308,7 +308,7 @@ pub struct Path {
 
     owd_phase_shift: Option<time::Duration>,
 
-    pub stream_sched_buf: Option<VecDeque<scheduler::DataToken>>,
+    pub token_tree: scheduler::DataTokenTree,
 
     pub frame_sched_buf: Option<VecDeque<Frame>>,
 }
@@ -360,7 +360,7 @@ impl Path {
             expected_path_status_seq_num: 0,
             owd_peer_reports: None,
             owd_phase_shift: None,
-            stream_sched_buf: Some(VecDeque::new()),
+            token_tree: scheduler::DataTokenTree::new(),
             frame_sched_buf: Some(VecDeque::new()),
         }
     }
@@ -389,6 +389,11 @@ impl Path {
         self.state == PathState::Active &&
             self.working() &&
             self.active_dcid_seq.is_some()
+    }
+
+    #[inline]
+    pub fn state(&self) -> &PathState {
+        &self.state
     }
 
     /// Returns whether the path can be used to send non-probing packets.

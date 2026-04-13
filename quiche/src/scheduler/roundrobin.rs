@@ -140,82 +140,38 @@ impl RoundRobin {
 // Batch round-robin: assign L bytes to each path
 impl super::FrameScheduler for RoundRobin {
     fn schedule(&mut self, state: &mut super::MPConnState) -> crate::Result<()> {
-        // Down-side of this approach: if not enough data is ready to be sent, data is only sent on the first path.
-        // for (pid, path) in state.paths.iter_mut() {
-        //     let token = DataToken::Stream {
-        //         sid: None,
-        //         len: Some(path.cwnd_av),
-        //         off: None,
-        //     };
-        //     path.data_queue.push_back(token);
-        // }
-
         let mut pids: VecDeque<_> = state.paths.keys().copied().collect();
-        let mut epoch = 0;
+        let mut epoch = 1;
         while let Some(pid) = pids.pop_front() {
             // let pid = state.next_path_roundrobin(self.prev_pid).ok_or(Error::Done)?;
             let cf_allowed = state.control_frames_zero_size();
             let path = state.paths.get_mut(&pid).unwrap();
-            if path.cwnd_av == 0 {
+            if path.cwnd_capacity == 0 {
                 if cf_allowed {
-                    path.control_queue.append(&mut state.common_control_frames);
+                    path.control_queue
+                        .append(&mut state.unassigned_control_frames);
                 }
                 continue;
             }
 
             // Schedule control frames on the path
-            path.control_queue.append(&mut state.common_control_frames);
+            path.control_queue
+                .append(&mut state.unassigned_control_frames);
 
             // Return once no stream with buffered data remains
-            let sid = state.highest_prio_stream().ok_or(Error::Done)?;
+            let stream_id = state.highest_prio_stream().ok_or(Error::Done)?;
 
             let token = DataToken::Stream {
-                sid: Some(sid),
-                len: None, // Send one packet
-                off: None,
-                epoch,
+                stream_id,
+                length: None, // Send one packet
+                offset: None,
             };
-            state.push_token_and_adjust_state(pid, token)?;
+            state.push_back_token(pid, epoch, token)?;
 
             // self.prev_pid = pid;
             pids.push_back(pid);
             epoch += 1;
         }
-
-        // let pids: Vec<usize> = state.paths.keys().copied().collect();
-
-        // let (pid, path) = state.paths
-        //     .iter()
-        //     .find_or_first(|(pid, _)| **pid > self.prev_pid)
-        //     .ok_or(Error::InvalidState)?;
-
-        // let pids: Vec<_> = state.paths.keys().copied().collect();
-
-        // let prev_pid_idx = state.paths
-        //     .iter()
-        //     .find_position(|(pid, _)| **pid > self.prev_pid)
-        //     .map(|(pid, _)| pid)
-        //     .unwrap_or(0);
-
-        // for i in 0..pids.len() {
-        //     let idx = prev_pid_idx + i
-        // }
-
-        // Schedule control frames
-        // TODO: reenable datagram handling
-        // let dgram_send_queue_len = conn.dgram_send_queue.len();
-        // if dgram_send_queue_len > 0 && send_pid == pid {
-        //     for _ in 0..dgram_send_queue_len {
-        //         let frame = StreamData::Dgram { id: None };
-        //         trace!("[{pid}] Schedule dgram {frame:?}");
-        //         stream_sched_buf.push_back(frame);
-        //     }
-        //     self.prev_pid = send_pid;
-        // } else {
-        //     trace!("[{pid}] Don't schedule dgram: queue_len={dgram_send_queue_len}, send_pid={send_pid}");
-        // }
-
-        // TODO: also handle STREAM frames
 
         Ok(())
     }
@@ -225,24 +181,33 @@ impl super::SimulatedPacketScheduler for RoundRobin {
     fn next_path(
         &mut self, state: &mut super::MPConnState, epoch: usize,
     ) -> crate::Result<(usize, DataToken)> {
-        let pid = state
-            .next_path_roundrobin(self.prev_pid)
-            .ok_or(Error::Done)?;
-        if state.paths.get(&pid).unwrap().cwnd_av == 0 {
-            // The next path may have data available; need to check that one first
-            return Err(Error::Done);
-        }
-        let sid = state.highest_prio_stream().ok_or(Error::Done)?;
+        todo!()
+        //     let pid = state
+        //         .next_path_roundrobin(self.prev_pid)
+        //         .ok_or(Error::Done)?;
+        //     if state.paths.get(&pid).unwrap().cwnd_av == 0 {
+        //         // The next path may have data available; need to check that one first
+        //         return Err(Error::Done);
+        //     }
+        //     let sid = state.highest_prio_stream().ok_or(Error::Done)?;
 
-        // TODO: I would like to say "send a single (or n) packet(s) with as much stream data as possible (in each)"
-        Ok((
-            pid,
-            DataToken::Stream {
-                sid: Some(sid),
-                len: None,
-                off: None,
-                epoch,
-            },
-        ))
+        //     // TODO: I would like to say "send a single (or n) packet(s) with as much stream data as possible (in each)"
+        //     Ok((
+        //         pid,
+        //         DataToken::Stream {
+        //             sid: Some(sid),
+        //             len: None,
+        //             off: None,
+        //             epoch,
+        //         },
+        //     ))
+
+        // /// Iterate over all paths in a round-robin fashion.
+        // pub fn next_path_roundrobin(&self, prev_pid: usize) -> Option<usize> {
+        //     match self.paths.range((prev_pid)..).next() {
+        //         Some((k, _)) => Some(*k),
+        //         None => self.paths.first_key_value().map(|(k, _)| *k),
+        //     }
+        // }
     }
 }
