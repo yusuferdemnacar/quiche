@@ -985,12 +985,7 @@ impl<'a> MPConnState<'a> {
 
         let mut unassigned_control_frames = VecDeque::new();
         for (pid, (token_queue, control_queue)) in pid_queues.iter_mut() {
-            *token_queue  =  conn
-                .paths
-                .get_mut(*pid)
-                .unwrap()
-                .token_tree
-                .clone(); // TODO: revert to putting the token tree into an option?
+            *token_queue = conn.paths.get_mut(*pid).unwrap().token_tree.clone(); // TODO: revert to putting the token tree into an option?
             token_queue.reset_availability();
             get_common_control_frames(
                 conn,
@@ -1622,7 +1617,8 @@ impl DataTokenTree {
 
     pub fn pop_front(&mut self) -> Option<(usize, DataToken)> {
         for (epoch, tokens) in self.tree.iter_mut() {
-            if let Some(pos) = tokens.iter().position(|(available, _)| *available) {
+            if let Some(pos) = tokens.iter().position(|(available, _)| *available)
+            {
                 let (available, token) = tokens.remove(pos).unwrap();
                 assert!(available);
                 return Some((*epoch, token));

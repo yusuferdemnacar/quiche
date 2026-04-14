@@ -166,7 +166,7 @@ impl super::FrameScheduler for MinRTT {
         let stream_ids: HashSet<_> = state.streams.keys().copied().collect();
         if self.known_streams.is_superset(&stream_ids) {
             // no new stream, nothing more to do
-            return Ok(())
+            return Ok(());
         }
 
         // let new_stream = stream_ids
@@ -175,20 +175,7 @@ impl super::FrameScheduler for MinRTT {
         state.clear_token_queue();
 
         let mut epoch = 0;
-        for (pid, cwnd_av) in ordered_pids.iter() {
-            // Send the control frames on the path with free cwnd or one the fastest path.
-            if *cwnd_av || no_path_has_cwnd {
-                state
-                    .paths
-                    .get_mut(pid)
-                    .unwrap()
-                    .control_queue
-                    .append(&mut state.unassigned_control_frames);
-            }
-
-            // TODO: improve stream_priority_groups
-            // the streams within one priority group must be "shuffled" to send on streams first that
-            // have not beeen serviced much
+        for (pid, _) in ordered_pids.iter() {
             for (_, streams) in state.stream_priority_groups() {
                 epoch += 1;
                 for stream in streams.iter() {

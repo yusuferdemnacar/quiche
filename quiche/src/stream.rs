@@ -1463,12 +1463,7 @@ impl SendBuf {
         // `data.front().off` and `off_front()` has been emitted already but is
         // still buffered (pending ack), so it *is* re-readable for
         // retransmission.
-        let earliest_off = self
-            .data
-            .front()
-            .map(|b| b.off)
-            .unwrap_or(self.off);
-        let actual_off = cmp::max(off, earliest_off);
+        let actual_off = cmp::max(off, self.earliest_off());
         let requested_end = off + len;
 
         let mut next_off = actual_off;
@@ -1602,6 +1597,17 @@ impl SendBuf {
         }
 
         Ok((initial_out_len - out_len, actual_off, fin))
+    }
+
+    /// Returns the earliest offset still physically held in the send buffer. Data before that has been acked and
+    /// dropped, and can no longer be retransmitted. Data between `data.front().off` and `off_front()` has
+    /// been emitted already but is still available.
+    pub fn earliest_off(&self) -> u64 {
+        self
+            .data
+            .front()
+            .map(|b| b.off)
+            .unwrap_or(self.off)
     }
 
     /// Updates the max_data limit to the given value.

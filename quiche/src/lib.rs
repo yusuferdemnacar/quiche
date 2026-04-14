@@ -4819,8 +4819,8 @@ impl Connection {
         }
 
         trace!(
-            "{} tx pkt {} len={} pn={} {}",
-            self.trace_id,
+            "[pid={}] tx pkt {} len={} pn={} {}",
+            send_pid,
             hdr_trace.unwrap_or_default(),
             payload_len,
             pn,
@@ -4833,7 +4833,7 @@ impl Connection {
         > = SmallVec::with_capacity(frames.len());
 
         for frame in &mut frames {
-            trace!("{} tx frm {:?}", self.trace_id, frame);
+            trace!("[pid={}] tx frm {:?}", send_pid, frame);
 
             qlog_with_type!(QLOG_PACKET_TX, self.qlog, _q, {
                 qlog_frames.push(frame.to_qlog());
@@ -5260,7 +5260,7 @@ impl Connection {
 
         // Calculate the space required for the packet, including the header
         // the payload length, the packet number and the AEAD overhead.
-        let mut overhead = b.off() + pn_len + crypto_overhead;
+        let overhead = b.off() + pn_len + crypto_overhead;
 
         // We assume that the payload length, which is only present in long
         // header packets, can always be encoded with a 2-byte varint.
@@ -5447,9 +5447,9 @@ impl Connection {
                 },
 
                 //TODO: add !dgram_emitted?
-                DataToken::Stream { stream_id, length: len_to_write, offset: off  }
+                DataToken::Stream { stream_id, mut length, offset  }
                     if send_data && (consider_standby_paths || !path.is_standby()) => {
-                    if matches!(len_to_write, Some(0)) {
+                    if matches!(length, Some(0)) {
                         // Drop the token
                         continue;
                     }
@@ -5466,7 +5466,15 @@ impl Connection {
                         },
                     };
 
-                    let stream_off = off.unwrap_or(stream.send.off_front());
+                    let mut stream_off = offset.unwrap_or(stream.send.off_front());
+                    let earliest_off = stream.send.earliest_off();
+                    if stream_off < earliest_off {
+                        // The requested offset was already ACKed. The adjustment of off and len will also be done
+                        // by emit_from_off but the `hdr_len` may be wrong if we don't update it already here.
+                        length = length.map(|len| len - earliest_off - stream_off);
+                        trace!("[pid={send_pid}] Forward stream_off from {stream_off} to {earliest_off}");
+                        stream_off = earliest_off;
+                    }
                     // if stream_off < stream.send.off_front() {
                     //     stream_off = stream.send.off_front();
                     // }
@@ -5499,14 +5507,14 @@ impl Connection {
                     // };
                     let mut max_len = left.saturating_sub(hdr_len);
                     max_len = cmp::min(
-                        len_to_write.unwrap_or(u64::MAX).try_into().unwrap_or(usize::MAX),
+                        length.unwrap_or(u64::MAX).try_into().unwrap_or(usize::MAX),
                         max_len);
 
                     let (mut stream_hdr, mut stream_payload) = b.split_at(hdr_off + hdr_len)?;
 
                     // Write stream data into the packet buffer.
-                    let (len, actual_off, fin) = if off.is_some() {
-                        let requested_len = len_to_write.unwrap_or(max_len as u64);
+                    let (len, actual_off, fin) = if offset.is_some() {
+                        let requested_len = length.unwrap_or(max_len as u64);
                         let res = stream
                             .send
                             .emit_from_off(&mut stream_payload.as_mut()[..max_len], stream_off, requested_len)?;
@@ -5524,8 +5532,8 @@ impl Connection {
                     let stream_off = actual_off;
 
                     // Don't requeue if len_to_write is None
-                    if let Some(len_to_write) = len_to_write {
-                        if (len as u64) < len_to_write {
+                    if let Some(length) = length {
+                        if (len as u64) < length {
                             if len == 0 {
                                 // if len == 0, we have probably hit a flow control limit..
                                 trace!("[pid={send_pid}] Consumed {len}B, requeue as non-available {token:?}, max_len={max_len}");
@@ -5533,8 +5541,9 @@ impl Connection {
                             } else {
                                 let token = DataToken::Stream {
                                     stream_id,
-                                    length: Some(len_to_write - len as u64),
-                                    offset: off.map(|off| off + len as u64),
+                                    length: Some(length - len as u64),
+                                    // offset: offset.map(|off| off + len as u64),
+                                    offset: offset.map(|_| stream_off + len as u64),
                                 };
                                 trace!("[pid={send_pid}] Consumed {len}B from actual_off={actual_off}B, requeue {token:?}");
                                 path.token_tree.push_back(epoch, token);
@@ -5950,8 +5959,7 @@ impl Connection {
         }
 
         trace!(
-            "{} tx pkt {} len={} pn={} {}",
-            self.trace_id,
+            "[pid={send_pid}] tx pkt {} len={} pn={} {}",
             hdr_trace.unwrap_or_default(),
             payload_len,
             pn,
@@ -5963,7 +5971,7 @@ impl Connection {
             SmallVec::with_capacity(frames.len());
 
         for frame in &mut frames {
-            trace!("{} tx frm {:?}", self.trace_id, frame);
+            trace!("[pid={send_pid}] tx frm {frame:?}");
 
             qlog_with_type!(QLOG_PACKET_TX, self.qlog, _q, {
                 qlog_frames.push(frame.to_qlog());
@@ -8549,7 +8557,7 @@ impl Connection {
         &mut self, frame: frame::Frame, hdr: &packet::Header,
         recv_path_id: usize, epoch: packet::Epoch, now: time::Instant,
     ) -> Result<()> {
-        trace!("{} rx frm {:?}", self.trace_id, frame);
+        trace!("[recv_pid={}] rx frm {:?}", recv_path_id, frame);
 
         #[cfg(feature = "qlog")]
         let mut qlog_event: Option<EventData> = None;
