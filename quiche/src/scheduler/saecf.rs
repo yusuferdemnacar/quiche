@@ -21,6 +21,8 @@ pub struct SAECF {
 
 impl super::FrameScheduler for SAECF {
     fn schedule(&mut self, state: &mut MPConnState) -> crate::Result<()> {
+        state.clear_frame_queue();
+
         // The fastest path by RTT
         let pf_pid = self.pf_pid(state)?;
         let mut ps_pid = self.ps_pid(state, pf_pid);
@@ -38,6 +40,7 @@ impl super::FrameScheduler for SAECF {
 
         let mut epoch = 1;
         while !streams.is_empty() {
+            // TODO: infinite loop
             // it += 1;
             // trace!(
             //     "ecf <- streams={:?}, ids={:?}, prev_id={}, pf={:?}, ps={:?}",
@@ -70,21 +73,25 @@ impl super::FrameScheduler for SAECF {
 
                 // We maintain a copy of non-empty streams
                 // TODO: correct sincve we don't copy streams anymore?
-                let buffered_updated =
+                let buffered =
                     state.streams.get(&stream_id).unwrap().buffered.get();
-                if buffered_updated == 0 {
+                let bytes_pending =
+                    state.streams.get(&stream_id).unwrap().bytes_pending.get();
+
+                if buffered.saturating_sub(bytes_pending) == 0 {
                     streams.remove(&stream_id);
-                } else {
-                    streams
-                        .get_mut(&stream_id)
-                        .unwrap()
-                        .buffered
-                        .set(buffered_updated);
                 }
+                // else {
+                //     streams
+                //         .get_mut(&stream_id)
+                //         .unwrap()
+                //         .buffered
+                //         .set(buffered_updated);
+                // }
 
                 // Slow path can't send additional packets -> recompute ti
                 let path = state.paths.get(&pid).unwrap();
-                if path.cwnd_capacity == 0
+                if path.cwnd_available == 0
                     && ps_pid.is_some()
                     && ps_pid.unwrap() == path.id
                 {

@@ -19,8 +19,6 @@ use crate::Type;
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::cmp;
-use std::cmp::max;
-use std::cmp::min;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -1616,15 +1614,37 @@ impl DataTokenTree {
     }
 
     pub fn pop_front(&mut self) -> Option<(usize, DataToken)> {
+        let mut result = None;
+        let mut remove_epoch = false;
         for (epoch, tokens) in self.tree.iter_mut() {
             if let Some(pos) = tokens.iter().position(|(available, _)| *available)
             {
                 let (available, token) = tokens.remove(pos).unwrap();
                 assert!(available);
-                return Some((*epoch, token));
+                // If this was the last token from that epoch, remove the epoch
+                remove_epoch = tokens.is_empty();
+                result = Some((*epoch, token));
             }
         }
-        None
+        if remove_epoch {
+            self.tree.remove(&result.as_ref().unwrap().0);
+        }
+        result
+    }
+
+    pub fn epochs(&self) -> Vec<usize> {
+        self.tree.keys().cloned().collect()
+    }
+
+    /// Move all elements from `old_epoch` to `new_epoch`.
+    pub fn move_epoch(
+        &mut self, old_epoch: usize, new_epoch: usize,
+    ) -> Result<()> {
+        let mut value =
+            self.tree.remove(&old_epoch).ok_or(Error::InvalidState)?;
+        let new = self.tree.entry(new_epoch).or_default();
+        new.append(&mut value);
+        Ok(())
     }
 }
 

@@ -8,11 +8,12 @@ use crate::{
 };
 
 const IDLE_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
-const DUP_ACK: bool = false;
+// const DUP_ACK: bool = false;
 
 #[derive(Debug, Default)]
 pub struct MinRTT {
     known_streams: HashSet<u64>,
+    pid_order: Vec<usize>,
 }
 
 impl super::PacketScheduler for MinRTT {
@@ -147,7 +148,8 @@ impl super::FrameScheduler for MinRTT {
             return Err(Error::Done);
         }
 
-        // Schedule control frames on the fastest path that has cwnd available (or on the fastest path)
+        // Schedule control frames on the fastest path that has cwnd available
+        // (or on the fastest path)
         let no_path_has_cwnd =
             ordered_pids.iter().find(|(_, cwnd_av)| *cwnd_av).is_none();
         for (pid, cwnd_av) in ordered_pids.iter() {
@@ -163,14 +165,27 @@ impl super::FrameScheduler for MinRTT {
             }
         }
 
+        let new_path = ordered_pids.len() != self.pid_order.len();
+
+        let rtt_order_changed = ordered_pids
+            .iter()
+            .map(|(pid, _)| *pid)
+            .zip(self.pid_order.iter())
+            .find(|(pid_a, pid_b)| pid_a != *pid_b)
+            .is_some();
+
         let stream_ids: HashSet<_> = state.streams.keys().copied().collect();
-        if self.known_streams.is_superset(&stream_ids) {
-            // no new stream, nothing more to do
+        let streams_unchanged = self.known_streams.is_superset(&stream_ids);
+
+        if streams_unchanged && !new_path && !rtt_order_changed {
             return Ok(());
         }
 
         // let new_stream = stream_ids
-        trace!("MinRTT: recalculate schedule");
+        trace!("MinRTT: recalculate schedule streams_unchanged={streams_unchanged} new_path={new_path} rtt_order_changed={rtt_order_changed}");
+
+        self.pid_order =
+            ordered_pids.iter().map(|(pid, _)| pid).copied().collect();
 
         state.clear_token_queue();
 
@@ -257,7 +272,7 @@ impl super::FrameScheduler for MinRTT {
 
 impl super::SimulatedPacketScheduler for MinRTT {
     fn next_path(
-        &mut self, state: &mut super::MPConnState, epoch: usize,
+        &mut self, _state: &mut super::MPConnState, _epoch: usize,
     ) -> crate::Result<(usize, DataToken)> {
         todo!()
         //     let stream_id = state.highest_prio_stream();
