@@ -906,7 +906,7 @@ impl std::fmt::Display for DataToken {
             } => {
                 write!(f, "S{stream_id}")?;
                 if let Some(offset) = offset {
-                    write!(f, "-{offset}")?;
+                    write!(f, "@{offset}")?;
                 }
                 if let Some(length) = length {
                     if *length < 999999 {
@@ -1431,14 +1431,17 @@ pub struct MPStreamRange {
 
 impl std::fmt::Display for MPStream<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "S[{}]{{ {}-", self.id, self.buffered.get())?;
+        write!(f, "S[{}]{{ ", self.id)?;
 
         let bytes_pending = self.bytes_pending.get();
         if bytes_pending < 999999 {
-            write!(f, "{}B }}", self.bytes_pending.get())
+            write!(f, "{}", self.bytes_pending.get())?;
         } else {
-            write!(f, "HiB }}")
+            write!(f, "Hi")?;
         }
+
+        write!(f, "/{}B }}", self.buffered.get())?;
+        Ok(())
     }
 }
 
