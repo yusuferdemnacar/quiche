@@ -134,7 +134,20 @@ fn packet_get_best_path(conn: &Connection) -> Option<(usize, &Path)> {
     }
 }
 
-// TODO: reenable datagram support
+/// A frame scheduler that prioritizes paths with the lowest RTT.
+///
+/// When scheduling, this implementation populates the token queues for *all*
+/// available paths. The paths are ordered from lowest to highest RTT.
+///
+/// For each path in that order, it iterates through all stream priority groups
+/// (from high priority to low) and assigns data tokens for all streams to the
+/// path's queue. The epoch for these tokens is incremented for each priority
+/// group and for each path.
+///
+/// The result is that for any given stream, the data token on the fastest path
+/// will have the lowest (earliest) epoch. For a given path, streams with higher
+/// priority (a lower priority value) will have lower epochs than streams with
+/// lower priority.
 impl super::FrameScheduler for MinRTT {
     fn schedule(&mut self, state: &mut super::MPConnState) -> crate::Result<()> {
         let ordered_pids: Vec<_> = state
@@ -212,66 +225,6 @@ impl super::FrameScheduler for MinRTT {
 
         Ok(())
     }
-
-    // fn schedule(&mut self, state: &mut super::MPConnState) -> crate::Result<()> {
-    //     // MinRTT derives a new decision each round
-    //     state.clear_queues();
-
-    //     let ordered_pids: Vec<_> = state
-    //         .paths
-    //         .iter()
-    //         .sorted_by_key(|(_, p)| p.rtt)
-    //         .map(|(pid, p)| (*pid, p.cwnd_available > 0))
-    //         .collect();
-
-    //     if ordered_pids.is_empty() {
-    //         return Err(Error::Done);
-    //     }
-
-    //     let no_path_has_cwnd =
-    //         ordered_pids.iter().find(|(_, cwnd_av)| *cwnd_av).is_none();
-
-    //     let mut epoch = 0;
-    //     'paths: for (pid, cwnd_av) in ordered_pids.iter() {
-    //         epoch += 1;
-
-    //         // Send the control frames on the path with free cwnd or one the fastest path.
-    //         if *cwnd_av || no_path_has_cwnd {
-    //             state
-    //                 .paths
-    //                 .get_mut(pid)
-    //                 .unwrap()
-    //                 .control_queue
-    //                 .append(&mut state.unassigned_control_frames);
-    //         }
-
-    //         // TODO: improve stream_priority_groups
-    //         // the streams within one priority group must be "shuffled" to send on streams first that
-    //         // have not beeen serviced much
-    //         for (_, streams) in state.stream_priority_groups() {
-    //             let mut stop_sending = false;
-    //             while !stop_sending {
-    //                 for stream in streams.iter() {
-    //                     stop_sending &= stream.buffered.get() == 0; // TODO: check flow control constraint
-    //                     if !stop_sending {
-    //                         let token = DataToken::Stream {
-    //                             stream_id: stream.id,
-    //                             offset: None,
-    //                             length: None, // Send one packet of data from this stream
-    //                             epoch,
-    //                         };
-    //                         // Returns new estimated cwnd
-    //                         if state.push_back_token(*pid, token)? <= 0 {
-    //                             continue 'paths;
-    //                         }
-    //                     }
-    //                 }
-    //             }
-    //         }
-    //     }
-
-    //     Ok(())
-    // }
 }
 
 impl super::SimulatedPacketScheduler for MinRTT {
@@ -279,44 +232,291 @@ impl super::SimulatedPacketScheduler for MinRTT {
         &mut self, _state: &mut super::MPConnState, _epoch: usize,
     ) -> crate::Result<(usize, DataToken)> {
         todo!()
-        //     let stream_id = state.highest_prio_stream();
+    }
+}
 
-        //     let control_frames_zero_size = state.control_frames_zero_size();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scheduler::{DataToken, DataTokenTree, FrameScheduler};
+    use crate::testing::Pipe;
+    use std::time::Duration;
 
-        //     if let Some((pid, path)) = state
-        //         .paths
-        //         .iter_mut()
-        //         .filter(|(_, p)| p.cwnd_available > 0)
-        //         .min_by(|(_, a), (_, b)| a.rtt.partial_cmp(&b.rtt).unwrap())
-        //     {
-        //         // Send all control frames on the fastest path
-        //         path.control_queue
-        //             .append(&mut state.unassigned_control_frames);
+    fn make_test_config() -> crate::Config {
+        let mut config = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
+        config
+            .load_cert_chain_from_pem_file("examples/cert.crt")
+            .unwrap();
+        config
+            .load_priv_key_from_pem_file("examples/cert.key")
+            .unwrap();
+        config
+            .set_application_protos(&[b"proto1", b"proto2"])
+            .unwrap();
+        config.verify_peer(false);
+        config.set_active_connection_id_limit(3); // >=2 for probing a 2nd path
+        config.set_initial_max_data(100_000);
+        config.set_initial_max_stream_data_bidi_local(100_000);
+        config.set_initial_max_stream_data_bidi_remote(100_000);
+        config.set_initial_max_streams_bidi(4);
+        config
+    }
 
-        //         if let Some(stream_id) = stream_id {
-        //             let token = DataToken::Stream {
-        //                 stream_id,
-        //                 length: Some(path.cwnd_available as usize),
-        //                 offset: None,
-        //                 epoch,
-        //             };
-        //             Ok((*pid, token))
-        //         } else {
-        //             Err(Error::Done)
-        //         }
-        //     } else if let Some((_, path)) = state
-        //         .paths
-        //         .iter_mut()
-        //         .min_by(|(_, a), (_, b)| a.rtt.partial_cmp(&b.rtt).unwrap())
-        //     {
-        //         if control_frames_zero_size {
-        //             path.control_queue
-        //                 .append(&mut state.unassigned_control_frames);
-        //         }
+    fn collect_stream_ids(tree: &DataTokenTree) -> Vec<u64> {
+        let mut tree = tree.clone();
+        let mut ids = Vec::new();
+        while let Some((_, tok)) = tree.pop_front() {
+            if let DataToken::Stream { stream_id, .. } = tok {
+                ids.push(stream_id);
+            }
+        }
+        ids
+    }
 
-        //         Err(Error::Done)
-        //     } else {
-        //         Err(Error::Done)
-        //     }
+    fn collect_tokens(tree: &DataTokenTree) -> Vec<(usize, DataToken)> {
+        let mut tree = tree.clone();
+        let mut tokens = Vec::new();
+        while let Some((epoch, tok)) = tree.pop_front() {
+            tokens.push((epoch, tok));
+        }
+        tokens
+    }
+
+    #[test]
+    fn test_minrtt_schedule_single_path() {
+        let mut config = make_test_config();
+        let mut pipe = Pipe::with_config(&mut config).unwrap();
+        pipe.handshake().unwrap();
+
+        pipe.client.stream_send(0, &[0u8; 10_000], false).unwrap();
+
+        let mut scheduler = MinRTT::default();
+        let mut state = crate::scheduler::MPConnState::new(&mut pipe.client);
+        assert_eq!(scheduler.schedule(&mut state), Ok(()));
+
+        let path = state.paths.values().next().unwrap();
+        assert!(!path.token_queue.epochs().is_empty());
+        assert!(scheduler.known_streams.contains(&0));
+        assert_eq!(scheduler.pid_order.len(), 1);
+    }
+
+    #[test_log::test]
+    fn test_minrtt_schedule_priority_groups() {
+        let mut config = make_test_config();
+        let mut pipe = Pipe::with_config(&mut config).unwrap();
+        pipe.handshake().unwrap();
+
+        // Stream 0, default priority (127)
+        pipe.client.stream_send(0, &[0u8; 1000], false).unwrap();
+        // Stream 4, higher priority (100), not incremental
+        pipe.client.stream_priority(4, 100, false).unwrap();
+        pipe.client.stream_send(4, &[0u8; 1000], false).unwrap();
+
+        let mut scheduler = MinRTT::default();
+        let mut state = crate::scheduler::MPConnState::new(&mut pipe.client);
+        assert_eq!(scheduler.schedule(&mut state), Ok(()));
+
+        let path = state.paths.values().next().unwrap();
+        let tokens = collect_tokens(&path.token_queue);
+
+        // MinRTT assigns epochs based on priority groups. Lower priority value = higher prio.
+        // So stream 4 (prio 100) should be in an earlier epoch than stream 0 (prio 127).
+        let stream4_token = tokens
+            .iter()
+            .find(|(_, t)| matches!(t, DataToken::Stream { stream_id: 4, .. }))
+            .unwrap();
+        let stream0_token = tokens
+            .iter()
+            .find(|(_, t)| matches!(t, DataToken::Stream { stream_id: 0, .. }))
+            .unwrap();
+
+        assert!(
+            stream4_token.0 < stream0_token.0,
+            "Higher priority stream should have smaller epoch",
+        );
+
+        assert!(scheduler.known_streams.contains(&0));
+        assert!(scheduler.known_streams.contains(&4));
+    }
+
+    #[test]
+    fn test_minrtt_schedule_new_stream_invalidation() {
+        let mut config = make_test_config();
+        let mut pipe = Pipe::with_config(&mut config).unwrap();
+        pipe.handshake().unwrap();
+
+        pipe.client.stream_send(0, &[0u8; 1000], false).unwrap();
+
+        let mut scheduler = MinRTT::default();
+        let mut state = crate::scheduler::MPConnState::new(&mut pipe.client);
+        scheduler.schedule(&mut state).unwrap();
+
+        let path = state.paths.values().next().unwrap();
+        let stream_ids1 = collect_stream_ids(&path.token_queue);
+        assert_eq!(stream_ids1, vec![0]);
+        assert_eq!(scheduler.known_streams, [0].iter().cloned().collect());
+
+        // The schedule should not change if nothing changes
+        let mut state2 = crate::scheduler::MPConnState::new(&mut pipe.client);
+        scheduler.schedule(&mut state2).unwrap();
+        assert!(
+            state2
+                .paths
+                .values()
+                .next()
+                .unwrap()
+                .token_queue
+                .epochs()
+                .is_empty(),
+            "Schedule should not be recalculated"
+        );
+
+        // Open a new stream
+        pipe.client.stream_send(4, &[0u8; 1000], false).unwrap();
+        let mut state3 = crate::scheduler::MPConnState::new(&mut pipe.client);
+        scheduler.schedule(&mut state3).unwrap();
+
+        let path3 = state3.paths.values().next().unwrap();
+        let stream_ids3 = collect_stream_ids(&path3.token_queue);
+
+        // The schedule is fully recalculated, so it should contain both.
+        assert!(stream_ids3.contains(&0));
+        assert!(stream_ids3.contains(&4));
+        assert!(scheduler.known_streams.contains(&0));
+        assert!(scheduler.known_streams.contains(&4));
+    }
+
+    #[test]
+    fn test_minrtt_schedule_rtt_change_invalidation() {
+        let mut config = make_test_config();
+        config.set_multipath(true);
+        let mut pipe = crate::testing::Pipe::with_config(&mut config).unwrap();
+        pipe.handshake().unwrap();
+
+        // Issue a second CID on each side so probing has identifiers to use.
+        let mut scid_bytes = [0; 16];
+        crate::rand::rand_bytes(&mut scid_bytes);
+        pipe.client
+            .new_source_cid(&crate::ConnectionId::from_ref(&scid_bytes), 1, false)
+            .unwrap();
+        crate::rand::rand_bytes(&mut scid_bytes);
+        pipe.server
+            .new_source_cid(&crate::ConnectionId::from_ref(&scid_bytes), 1, false)
+            .unwrap();
+        pipe.advance().unwrap();
+
+        let server_addr = crate::testing::Pipe::server_addr();
+        let client_addr_2 = "127.0.0.1:5678".parse().unwrap();
+        pipe.client.probe_path(client_addr_2, server_addr).unwrap();
+        pipe.advance().unwrap();
+        assert_eq!(pipe.client.paths.len(), 2);
+
+        pipe.client.stream_send(0, &[0u8; 10000], false).unwrap();
+
+        let mut scheduler = MinRTT::default();
+
+        // First run: path 1 is faster (20ms)
+        let mut state1 = crate::scheduler::MPConnState::new(&mut pipe.client);
+        let pids: Vec<_> =
+            state1.paths.iter().map(|(p, _)| *p).sorted().collect();
+        let path0_pid = pids[0];
+        let path1_pid = pids[1];
+        state1.paths.get_mut(&path0_pid).unwrap().rtt =
+            Duration::from_millis(100);
+        state1.paths.get_mut(&path1_pid).unwrap().rtt = Duration::from_millis(20);
+
+        scheduler.schedule(&mut state1).unwrap();
+
+        // pid_order should have faster path first, but it is re-sorted internally
+        // so we need to check against the sorted pids from the state.
+        let sorted_pids_in_sched: Vec<usize> = state1
+            .paths
+            .iter()
+            .sorted_by_key(|(_, p)| p.rtt)
+            .map(|(p, _)| *p)
+            .collect();
+        assert_eq!(scheduler.pid_order, sorted_pids_in_sched);
+        assert_eq!(scheduler.pid_order, vec![path1_pid, path0_pid]);
+
+        // Both paths should have tokens.
+        let path0_tokens1 =
+            collect_tokens(&state1.paths.get(&path0_pid).unwrap().token_queue);
+        let path1_tokens1 =
+            collect_tokens(&state1.paths.get(&path1_pid).unwrap().token_queue);
+        assert!(!path0_tokens1.is_empty());
+        assert!(!path1_tokens1.is_empty());
+
+        // Epochs on the faster path (path1) should be smaller.
+        let stream0_tok_path0 = path0_tokens1
+            .iter()
+            .find(|(_, t)| matches!(t, DataToken::Stream { stream_id: 0, .. }))
+            .unwrap();
+        let stream0_tok_path1 = path1_tokens1
+            .iter()
+            .find(|(_, t)| matches!(t, DataToken::Stream { stream_id: 0, .. }))
+            .unwrap();
+        assert!(
+            stream0_tok_path1.0 < stream0_tok_path0.0,
+            "Faster path should have smaller epoch"
+        );
+
+        // Second run: nothing changed, so scheduler should do nothing.
+        let mut state2 = crate::scheduler::MPConnState::new(&mut pipe.client);
+        // We need to apply the same RTT hacks to ensure the state is "unchanged" from the scheduler's perspective
+        state2.paths.get_mut(&path0_pid).unwrap().rtt =
+            Duration::from_millis(100);
+        state2.paths.get_mut(&path1_pid).unwrap().rtt = Duration::from_millis(20);
+        scheduler.schedule(&mut state2).unwrap();
+        assert!(state2
+            .paths
+            .get(&path0_pid)
+            .unwrap()
+            .token_queue
+            .epochs()
+            .is_empty());
+        assert!(state2
+            .paths
+            .get(&path1_pid)
+            .unwrap()
+            .token_queue
+            .epochs()
+            .is_empty());
+
+        // Third run: make path 0 faster and see if schedule is invalidated.
+        let mut state3 = crate::scheduler::MPConnState::new(&mut pipe.client);
+        state3.paths.get_mut(&path0_pid).unwrap().rtt = Duration::from_millis(10);
+        state3.paths.get_mut(&path1_pid).unwrap().rtt = Duration::from_millis(50);
+        scheduler.schedule(&mut state3).unwrap();
+
+        let sorted_pids_in_sched3: Vec<usize> = state3
+            .paths
+            .iter()
+            .sorted_by_key(|(_, p)| p.rtt)
+            .map(|(p, _)| *p)
+            .collect();
+        assert_eq!(scheduler.pid_order, sorted_pids_in_sched3);
+        assert_eq!(scheduler.pid_order, vec![path0_pid, path1_pid]);
+
+        // Both paths should have tokens again.
+        let path0_tokens3 =
+            collect_tokens(&state3.paths.get(&path0_pid).unwrap().token_queue);
+        let path1_tokens3 =
+            collect_tokens(&state3.paths.get(&path1_pid).unwrap().token_queue);
+        assert!(!path0_tokens3.is_empty());
+        assert!(!path1_tokens3.is_empty());
+
+        // Epochs on the now-faster path (path0) should be smaller.
+        let stream0_tok_path0_3 = path0_tokens3
+            .iter()
+            .find(|(_, t)| matches!(t, DataToken::Stream { stream_id: 0, .. }))
+            .unwrap();
+        let stream0_tok_path1_3 = path1_tokens3
+            .iter()
+            .find(|(_, t)| matches!(t, DataToken::Stream { stream_id: 0, .. }))
+            .unwrap();
+        assert!(
+            stream0_tok_path0_3.0 < stream0_tok_path1_3.0,
+            "Faster path should now have smaller epoch"
+        );
     }
 }
