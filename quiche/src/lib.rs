@@ -5000,11 +5000,13 @@ impl Connection {
 
         let mut state = scheduler::MPConnState::new(self);
 
-        let initial_state_str = if log_enabled!(log::Level::Trace) {
-            Some(state.to_string())
-        } else {
-            None
-        };
+        // let initial_state_str = if log_enabled!(log::Level::Trace) {
+        //     Some(state.to_string())
+        // } else {
+        //     None
+        // };
+
+        trace!("[Input] {}", state);
 
         let mut i = 0;
         for scheduler in schedulers {
@@ -5028,9 +5030,8 @@ impl Connection {
                 },
             }
 
-            if log_enabled!(log::Level::Trace) {
-                trace!("[Scheduler {i}] {} => {}", initial_state_str.as_ref().unwrap(), state);
-            }
+            // trace!("[Scheduler {i}] {} => {}", initial_state_str.as_ref().unwrap(), state);
+            trace!("[Scheduler {i}] {}", state);
             i += 1;
         }
 
@@ -5444,10 +5445,6 @@ impl Connection {
                 //TODO: add !dgram_emitted?
                 DataToken::Stream { stream_id, mut length, offset  }
                     if send_data && (consider_standby_paths || !path.is_standby()) => {
-                    if matches!(length, Some(0)) {
-                        // Drop the token
-                        continue;
-                    }
 
                     let stream = match self.streams.get_mut(stream_id) {
                         Some(v) if !v.send.is_stopped() => v,
@@ -5466,13 +5463,16 @@ impl Connection {
                     if stream_off < earliest_off {
                         // The requested offset was already ACKed. The adjustment of off and len will also be done
                         // by emit_from_off but the `hdr_len` may be wrong if we don't update it already here.
-                        length = length.map(|len| len - earliest_off - stream_off);
-                        trace!("[pid={send_pid}] Forward stream_off from {stream_off} to {earliest_off}");
+                        let new_length = length.map(|len| len.saturating_sub(earliest_off - stream_off));
+                        trace!("[pid={send_pid}] Forward stream_off from {stream_off} to {earliest_off}, decreasing length from {length:?} to {new_length:?}");
+                        length = new_length;
                         stream_off = earliest_off;
                     }
-                    // if stream_off < stream.send.off_front() {
-                    //     stream_off = stream.send.off_front();
-                    // }
+
+                    // Drop the token
+                    if matches!(length, Some(0)) {
+                        continue;
+                    }
 
                     // Encode the frame.
                     //
@@ -5531,7 +5531,7 @@ impl Connection {
                         if (len as u64) < length {
                             if len == 0 {
                                 // if len == 0, we have probably hit a flow control limit..
-                                trace!("[pid={send_pid}] Consumed {len}B, requeue as non-available {token:?}, max_len={max_len}");
+                                trace!("[pid={send_pid}] Consumed {len}B, requeue on E{epoch} as non-available {token:?}, max_len={max_len}");
                                 path.token_tree.push_unavailable(epoch, token);
                             } else {
                                 let token = DataToken::Stream {
@@ -5540,7 +5540,7 @@ impl Connection {
                                     // offset: offset.map(|off| off + len as u64),
                                     offset: offset.map(|_| stream_off + len as u64),
                                 };
-                                trace!("[pid={send_pid}] Consumed {len}B from actual_off={actual_off}B, requeue {token:?}");
+                                trace!("[pid={send_pid}] Consumed {len}B from actual_off={actual_off}B, requeue on E{epoch} {token:?}");
                                 path.token_tree.push_back(epoch, token);
                             }
                         }
