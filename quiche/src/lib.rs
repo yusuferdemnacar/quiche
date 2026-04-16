@@ -5315,7 +5315,8 @@ impl Connection {
         let payload_offset = b.off();
 
         let cwnd_available = path.recovery.cwnd_available().saturating_sub(overhead);
-        trace!("get_packet_for_path: cwnd {} -> {}", path.recovery.cwnd_available(), cwnd_available);
+        // trace!("[pid={send_pid}] get_packet_for_path: cwnd {} -> {}", path.recovery.cwnd_available(), cwnd_available);
+
 
         let mut frames: SmallVec<[frame::Frame; 1]> = SmallVec::new();
 
@@ -5325,6 +5326,8 @@ impl Connection {
         let path = self.paths.get_mut(send_pid)?;
         let mut frame_queue = path.frame_sched_buf.take().unwrap_or_default();
         // let mut token_tree = path.token_tree.take().unwrap_or_default();
+
+        trace!("[pid={send_pid}] Token tree: {}", path.token_tree);
 
         // trace!("[pid={send_pid}] Frame queue: {frame_queue:?}");
 
@@ -5368,21 +5371,13 @@ impl Connection {
         left = cmp::min(left, cwnd_available);
 
         path.frame_sched_buf = Some(frame_queue);
-        //Add stream data from Data queue
-
-        //TODO: find better loop condition: rewrite to while let and integrate checks if enough
-        //space is left in the body
-        // let mut stream_items = stream_queue.len();
-        // let stream_items = -1;
-
-        // trace!("[pid={send_pid}] begin: stream_queue={stream_queue:?} left={left}B");
 
         // let correct_packet_type = pkt_type == packet::Type::Short || pkt_type == packet::Type::ZeroRTT;
         // let send_data = correct_packet_type && !is_closing && path.active();
         let send_data = !is_closing && path.active();
 
         while let Some((epoch, token)) = path.token_tree.pop_front() {
-            trace!("[pid={send_pid}] packet left={left}B token={token:?}");
+            trace!("[pid={send_pid}] packet left={left}B token={token:?}, tree={}", path.token_tree);
             if left == 0 {
                 // Couldn't process this token -> push it back for the next packet.
                 path.token_tree.push_front(epoch, token);
@@ -5600,7 +5595,7 @@ impl Connection {
             }
         }
 
-        trace!("[pid={send_pid}] final token_tree: {:?}", path.token_tree);
+        trace!("[pid={send_pid}] final token_tree: {}", path.token_tree);
         // path.token_tree = Some(token_tree);
         //Apply state updates before giving away frames Vector
         //let update = generate_state_update(&frames, self, now, send_pid);

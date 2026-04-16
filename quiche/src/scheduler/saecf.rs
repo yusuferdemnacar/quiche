@@ -21,7 +21,7 @@ pub struct SAECF {
 
 impl super::FrameScheduler for SAECF {
     fn schedule(&mut self, state: &mut MPConnState) -> crate::Result<()> {
-        state.clear_frame_queue();
+        state.clear_token_queue();
 
         // The fastest path by RTT
         let pf_pid = self.pf_pid(state)?;
@@ -36,30 +36,21 @@ impl super::FrameScheduler for SAECF {
             .append(&mut state.unassigned_control_frames);
 
         // All streams with data to send
-        let mut streams = self.streams(state);
+        // let mut streams = self.streams(state);
 
-        let mut epoch = 1;
-        while !streams.is_empty() {
-            // TODO: infinite loop
-            // it += 1;
-            // trace!(
-            //     "ecf <- streams={:?}, ids={:?}, prev_id={}, pf={:?}, ps={:?}",
-            //     streams,
-            //     stream_ids,
-            //     conn.scheduler.ecf_state.prev_stream_id,
-            //     pf,
-            //     ps
-            // );
+        let mut epoch = 0;
+        loop {
+            epoch += 1;
             let pf = state.paths.get(&pf_pid).unwrap();
             let ps = ps_pid.map(|pid| state.paths.get(&pid).unwrap());
-            let result = self.ecf(&streams, self.prev_stream_id, &pf, &ps);
-            // if log_enabled!(log::Level::Trace) {
-            //     let ps_str = match ps {
-            //         Some(ref v) => format!("Some({v})"),
-            //         None => "None".to_string(),
-            //     };
-            //     trace!("ECF {it}: streams={:?}, prev_id={}, pf={pf}, ps={ps_str} -> {result:?}", streams, self.prev_stream_id);
-            // }
+            let result = self.ecf(&state.streams, self.prev_stream_id, &pf, &ps);
+            if log_enabled!(log::Level::Trace) {
+                let ps_str = match ps {
+                    Some(ref v) => format!("Some({v})"),
+                    None => "None".to_string(),
+                };
+                trace!("SAECF {epoch}: prev_id={}, pf={pf}, ps={ps_str} -> {result:?}", self.prev_stream_id);
+            }
             if let Some((pid, stream_id)) = result {
                 self.prev_stream_id = stream_id;
 
@@ -71,34 +62,14 @@ impl super::FrameScheduler for SAECF {
 
                 state.push_back_token(pid, epoch, token)?;
 
-                // We maintain a copy of non-empty streams
-                // TODO: correct sincve we don't copy streams anymore?
-                let buffered =
-                    state.streams.get(&stream_id).unwrap().buffered.get();
-                let bytes_pending =
-                    state.streams.get(&stream_id).unwrap().bytes_pending.get();
-
-                if buffered.saturating_sub(bytes_pending) == 0 {
-                    streams.remove(&stream_id);
-                }
-                // else {
-                //     streams
-                //         .get_mut(&stream_id)
-                //         .unwrap()
-                //         .buffered
-                //         .set(buffered_updated);
-                // }
-
-                // Slow path can't send additional packets -> recompute ti
+                // Slow path can't send additional packets -> recompute it
                 let path = state.paths.get(&pid).unwrap();
-                if path.cwnd_available == 0
+                if path.cwnd_available <= 0
                     && ps_pid.is_some()
                     && ps_pid.unwrap() == path.id
                 {
                     ps_pid = self.ps_pid(state, pf_pid);
                 }
-
-                epoch += 1;
             } else {
                 break;
             }
@@ -122,7 +93,7 @@ impl<'a> SAECF {
         state
             .paths
             .iter()
-            .filter(|(_, p)| p.cwnd_capacity > 0)
+            .filter(|(_, p)| p.cwnd_available > 0)
             .filter(|(pid, _)| pf_pid != **pid)
             .min_by(|a, b| a.1.rtt.cmp(&b.1.rtt))
             .map(|(pid, _)| *pid)
@@ -153,7 +124,7 @@ impl<'a> SAECF {
             None => streams.first_key_value()?.1,
         };
 
-        if pf.cwnd_capacity > 0 {
+        if pf.cwnd_available > 0 {
             return Some((pf.id, stream.id));
         }
 
@@ -161,7 +132,7 @@ impl<'a> SAECF {
             trace!("ECF: no path available");
             return None;
         }
-        let ps = ps.as_ref().unwrap();
+        let ps = ps.unwrap();
 
         // Maximum of the rttvars
         let delta = std::cmp::max(pf.rttvar, ps.rttvar).as_micros() as u64;
@@ -172,11 +143,21 @@ impl<'a> SAECF {
                 None => streams.first_key_value()?.1,
             };
 
+            let bytes_left = stream
+                .buffered
+                .get()
+                .saturating_sub(stream.bytes_pending.get());
+
+            // Check if we need to schedule more packets for this stream
+            if bytes_left == 0 {
+                continue;
+            }
+
             // Calculate k = BytesUntilCompletion(stream)
-            let left = stream.buffered.get() / L;
+            let left = bytes_left / L;
             let k = if left == 0 {
                 // stream_size is smaller than L, i.e., fits into a single packet
-                stream.buffered.get()
+                bytes_left
             } else {
                 let weight = 1.0 / streams.len() as f64; // Weight of all streams is equal
                 let g = (1.0 - weight) / weight;
@@ -214,11 +195,11 @@ impl<'a> SAECF {
                     return Some((ps.id, stream.id));
                 }
             } else {
-                trace!(
-                    "ECF: S{} uses ps [B]: {n}*pf_rtt < {} * (ps_rtt+delta)",
-                    stream.id,
-                    1 + beta
-                );
+                // trace!(
+                //     "ECF: S{} uses ps [B]: {n}*pf_rtt < {} * (ps_rtt+delta)",
+                //     stream.id,
+                //     1 + beta
+                // );
                 self.waiting.remove(&stream.id);
                 return Some((ps.id, stream.id));
             }

@@ -181,6 +181,10 @@ impl super::FrameScheduler for MinRTT {
             return Ok(());
         }
 
+        // TODO: check how much work it is to inject the new stream
+        // (closed streams are automatically garbage-collected)
+        // Also, use data_tree.move_epoch
+
         // let new_stream = stream_ids
         trace!("MinRTT: recalculate schedule streams_unchanged={streams_unchanged} new_path={new_path} rtt_order_changed={rtt_order_changed}");
 

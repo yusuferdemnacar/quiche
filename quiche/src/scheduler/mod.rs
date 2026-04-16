@@ -24,7 +24,6 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::convert::TryInto;
 use std::fmt::Debug;
-use std::fmt::Display;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::Duration;
@@ -841,6 +840,7 @@ fn get_common_control_frames(
 /// used for scheduling stream data
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DataToken {
+    ///
     Stream {
         /// The stream to send.
         stream_id: u64,
@@ -1101,6 +1101,7 @@ impl<'a> MPConnState<'a> {
                 };
                 let token_size: isize =
                     token_size.try_into().unwrap_or(isize::MAX);
+                let prev_cwnd_av = path.cwnd_available;
                 path.cwnd_available =
                     path.cwnd_available.saturating_sub(token_size);
 
@@ -1122,9 +1123,14 @@ impl<'a> MPConnState<'a> {
                         .insert(start, end);
                 }
 
+                let prev_bytes_pending = stream.bytes_pending.get();
                 stream
                     .bytes_pending
                     .update(|b| b.saturating_add(token_size as u64));
+
+                trace!("Updated state with {token}: cwnd_av={}->{}, bytes_pending={}->{}",
+                    prev_cwnd_av, path.cwnd_available,
+                    prev_bytes_pending, stream.bytes_pending.get());
             },
             DataToken::Dgram { .. } => todo!(),
         };
@@ -1182,7 +1188,7 @@ impl<'a> MPConnState<'a> {
         for (_, p) in self.paths.iter_mut() {
             p.token_queue.clear();
             p.cwnd_available = p.cwnd_capacity as isize;
-            // TODO: subtract frame wire len
+            // TODO: subtract frame wire len again
         }
 
         for (_, s) in self.streams.iter_mut() {
@@ -1541,7 +1547,7 @@ pub struct DataTokenTree {
     available: bool,
 }
 
-impl Display for DataTokenTree {
+impl std::fmt::Display for DataTokenTree {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for (i, (epoch, tokens)) in self.tree.iter().enumerate() {
             if i > 0 {
@@ -1624,6 +1630,7 @@ impl DataTokenTree {
                 // If this was the last token from that epoch, remove the epoch
                 remove_epoch = tokens.is_empty();
                 result = Some((*epoch, token));
+                break;
             }
         }
         if remove_epoch {
