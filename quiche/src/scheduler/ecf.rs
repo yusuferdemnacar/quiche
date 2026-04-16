@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fmt::Debug, rc::Rc};
+use std::{collections::BTreeMap, fmt::Debug, rc::Rc, result};
 
 use crate::{
     scheduler::{
@@ -15,6 +15,8 @@ pub struct ECF {
 
 impl super::FrameScheduler for ECF {
     fn schedule(&mut self, state: &mut MPConnState) -> crate::Result<()> {
+        state.clear_token_queue();
+
         // The fastest path by RTT
         let pf_pid = self.pf_pid(state)?;
         let mut ps_pid = self.ps_pid(state, pf_pid);
@@ -27,14 +29,23 @@ impl super::FrameScheduler for ECF {
             .control_queue
             .append(&mut state.unassigned_control_frames);
 
-        // All streams with data to send
-        let mut streams = self.streams(state);
-
         let mut epoch = 0;
-        while !streams.is_empty() {
+        loop {
+            epoch += 1;
             let pf = state.paths.get(&pf_pid).unwrap();
             let ps = ps_pid.map(|pid| state.paths.get(&pid).unwrap());
-            let result = self.ecf(&streams, self.prev_stream_id, &pf, &ps);
+            let result = self.ecf(&state.streams, self.prev_stream_id, &pf, &ps);
+
+            if log_enabled!(log::Level::Trace) {
+                let ps_str = match ps {
+                    Some(ref v) => format!("Some({v})"),
+                    None => "None".to_string(),
+                };
+                trace!(
+                    "ECF {epoch}: prev_id={}, pf={pf}, ps={ps_str} -> {result:?}",
+                    self.prev_stream_id
+                );
+            }
 
             if let Some((pid, stream_id)) = result {
                 self.prev_stream_id = stream_id;
@@ -46,24 +57,8 @@ impl super::FrameScheduler for ECF {
                 };
 
                 state.push_back_token(pid, epoch, token)?;
-
-                // We maintain a copy of non-empty streams
-                // TODO: is that fine with Rc<Stream>?!
-                let buffered_updated =
-                    state.streams.get(&stream_id).unwrap().buffered.get();
-                if buffered_updated == 0 {
-                    streams.remove(&stream_id);
-                } else {
-                    streams
-                        .get_mut(&stream_id)
-                        .unwrap()
-                        .buffered
-                        .set(buffered_updated);
-                }
-
-                // Slow path can't send additional packets -> recompute ti
                 let path = state.paths.get(&pid).unwrap();
-                if path.cwnd_capacity == 0
+                if path.cwnd_available <= 0
                     && ps_pid.is_some()
                     && ps_pid.unwrap() == path.id
                 {
@@ -72,8 +67,6 @@ impl super::FrameScheduler for ECF {
             } else {
                 break;
             }
-
-            epoch += 1;
         }
 
         Ok(())
@@ -136,7 +129,7 @@ impl<'a> ECF {
         state
             .paths
             .iter()
-            .filter(|(_, p)| p.cwnd_capacity > 0)
+            .filter(|(_, p)| p.cwnd_available > 0)
             .filter(|(pid, _)| pf_pid != **pid)
             .min_by(|a, b| a.1.rtt.cmp(&b.1.rtt))
             .map(|(pid, _)| *pid)
@@ -167,14 +160,14 @@ impl<'a> ECF {
             None => streams.first_key_value()?.1,
         };
 
-        if pf.cwnd_capacity > 0 {
+        if pf.cwnd_available > 0 {
             return Some((pf.id, stream.id));
         }
 
         if ps.is_none() {
             return None;
         }
-        let ps = ps.as_ref().unwrap();
+        let ps = ps.unwrap();
 
         // Total data left to send (Connection-level for ECF)
         let k: u64 = streams.values().map(|s| s.buffered.get()).sum();
