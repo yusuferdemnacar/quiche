@@ -5113,7 +5113,7 @@ impl Connection {
             (Some(path.local_addr()), Some(path.peer_addr()), path.probing_required())
         };
         match pkt_type {
-            Ok(Type::Short) => {
+            Ok(Type::Short) | Err(Error::Done) => {
                 if probing_required {
                     self.send_on_path(out, local_addr, peer_addr)
                 } else {
@@ -5134,7 +5134,7 @@ impl Connection {
             Ok(_) => {
                 self.send_on_path(out, local_addr, peer_addr)
             },
-            Err(e) => Err(e)
+            _ => unreachable!(),
         }
     }
 
@@ -5150,6 +5150,7 @@ impl Connection {
         }
 
         if self.is_draining() {
+            trace!("get_packet_for_path: Return done since draining");
             return Err(Error::Done);
         }
 
@@ -5179,7 +5180,6 @@ impl Connection {
         let crypto_space = self.pkt_num_spaces.crypto.get_mut(epoch);
 
         let multipath = self.paths.multipath();
-        let n_paths = self.paths.len();
 
         let path = self.paths.get_mut(send_pid)?;
         let needs_ack_eliciting = path.needs_ack_eliciting;
