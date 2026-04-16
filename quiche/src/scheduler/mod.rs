@@ -1724,6 +1724,12 @@ impl DataTokenTree {
         new.append(&mut value);
         Ok(())
     }
+
+    pub fn iter_epoch(
+        &self, epoch: usize,
+    ) -> Option<impl Iterator<Item = &(bool, DataToken)>> {
+        self.tree.get(&epoch).map(|t| t.iter())
+    }
 }
 
 /// An efficient set for tracking stream byte offsets using disjoint ranges.
