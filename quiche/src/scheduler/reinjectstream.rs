@@ -144,18 +144,12 @@ impl super::FrameScheduler for ReinjectStream {
             }
 
             // The frame should have been ACKed and should be reinjected now
-            let frame_end = off + len as u64;
-            let reinject = !acked.contains_range(off, frame_end);
-
-            if reinject {
-                let mut should_be_retried = false;
+            if !acked.contains_range(off, off + len as u64) {
                 for pid in &ordered_pids {
                     let path_sent = self.path_sent.entry(*pid).or_default();
                     let contains =
                         path_sent.contains_range(off, off + len as u64);
-                    let cwnd_av =
-                        state.paths.get(pid).unwrap().cwnd_capacity as u64 > len;
-                    if !contains && cwnd_av {
+                    if !contains {
                         // Immediately mark as sent on this path to avoid multiple reinjections
                         // of the same range before it actually becomes in-flight.
                         path_sent.insert(off, off + len as u64);
@@ -167,20 +161,8 @@ impl super::FrameScheduler for ReinjectStream {
                         };
                         state.push_front_token(*pid, 0, token).unwrap();
                         trace!("ReinjectStream-{target_stream_id}: do reinject {off}+{len}B on P{pid}, acked={:?}", acked.ranges());
-                        should_be_retried = false;
                         break;
-                    } else if !contains && !cwnd_av {
-                        should_be_retried = true;
                     }
-                }
-                if should_be_retried {
-                    self.inflight.push(InflightFrame {
-                        check_time,
-                        off,
-                        len,
-                    });
-                    trace!("ReinjectStream-{target_stream_id}: could not reinject {off}+{len}B, requeue");
-                    break;
                 }
             }
         }

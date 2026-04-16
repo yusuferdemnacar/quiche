@@ -55,71 +55,54 @@ impl super::FrameScheduler for RedundantStream {
     ) -> crate::Result<()> {
         let target_stream_id = self.stream_id.ok_or(Error::Done)?;
 
-        // Collect all tokens that belong to the target stream, together with
-        // the path they currently live on.  We snapshot them here so that we
-        // can borrow `state.paths` mutably below.
-        let tokens: Vec<(usize, DataToken)> = state
-            .paths
-            .iter()
-            .flat_map(|(pid, p)| {
-                vec![] // TODO!
-                       // p.token_queue
-                       //     .iter()
-                       //     .filter(|t| {
-                       //         if let DataToken::Stream { stream_id, .. } = t {
-                       //             *stream_id == target_stream_id
-                       //         } else {
-                       //             false
-                       //         }
-                       //     })
-                       //     .map(move |t| (*pid, t.clone()))
-            })
-            .collect();
+        // Is the stream already created / already done?
+        // Not needed for correctness but avoids log messages
+        if !state.streams.contains_key(&target_stream_id) {
+            return Err(Error::Done);
+        }
 
-        // Build a path ordering by ascending RTT so we can quickly find the
-        // fastest path that differs from the token's source path.
-        let ordered_pids: Vec<_> = state
+        let token = DataToken::Stream {
+            stream_id: target_stream_id,
+            offset: Some(0),
+            length: Some(u64::MAX),
+        };
+
+        let pids_token_missing: Vec<_> = state
             .paths
             .iter()
-            .sorted_by_key(|(_, p)| p.rtt)
+            .filter(|(_, path)| {
+                path.token_queue
+                    .iter_epoch(0)
+                    .map(|mut it| {
+                        it.find(|(_, t)| match t {
+                            DataToken::Stream {
+                                stream_id,
+                                offset,
+                                length,
+                            } => {
+                                *stream_id == target_stream_id
+                                    && offset.is_some()
+                                    && length.is_some()
+                            },
+                            DataToken::Dgram { .. } => false,
+                        })
+                        // If no such token on epoch 0 was found, it needs to be inserted
+                        .is_none()
+                    })
+                    // If epoch 0 has no tokens, the token needs to be inserted
+                    .unwrap_or(true)
+            })
             .map(|(pid, _)| *pid)
             .collect();
 
-        for (src_pid, token) in tokens {
-            // Find the fastest path that is not the source path.
-            let send_pid = ordered_pids
-                .iter()
-                .find(|ordered_pid| **ordered_pid != src_pid);
-
-            if let Some(send_pid) = send_pid {
-                // Reconstruct the token, preserving sid/off/len and resetting
-                // epoch to 0 so the send logic treats it as a fresh frame.
-                let dup_token = match token {
-                    DataToken::Stream {
-                        stream_id,
-                        length,
-                        offset,
-                        ..
-                    } => {
-                        // The filter above guarantees sid == Some(target_stream_id).
-                        DataToken::Stream {
-                            stream_id,
-                            length,
-                            offset,
-                        }
-                    },
-                    // Dgram tokens are excluded by the filter above; this arm
-                    // is here only for exhaustiveness.
-                    DataToken::Dgram { id, .. } => DataToken::Dgram { id },
-                };
-                state
-                    .paths
-                    .get_mut(send_pid)
-                    .unwrap()
-                    .token_queue
-                    .push_front(0, dup_token);
-            }
+        if !pids_token_missing.is_empty() {
+            trace!("RedundantStream: push token to paths {pids_token_missing:?}");
         }
+
+        for pid in pids_token_missing {
+            state.push_back_token(pid, 0, token.clone())?;
+        }
+
         Ok(())
     }
 }
