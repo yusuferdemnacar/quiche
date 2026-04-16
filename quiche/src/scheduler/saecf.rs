@@ -257,3 +257,132 @@ impl SimulatedPacketScheduler for SAECF {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scheduler::{DataTokenTree, FrameScheduler};
+
+    fn make_test_config() -> crate::Config {
+        let mut config = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
+        config
+            .load_cert_chain_from_pem_file("examples/cert.crt")
+            .unwrap();
+        config
+            .load_priv_key_from_pem_file("examples/cert.key")
+            .unwrap();
+        config
+            .set_application_protos(&[b"proto1", b"proto2"])
+            .unwrap();
+        config.verify_peer(false);
+        config.set_active_connection_id_limit(3);
+        config.set_initial_max_data(100_000);
+        config.set_initial_max_stream_data_bidi_local(100_000);
+        config.set_initial_max_stream_data_bidi_remote(100_000);
+        config.set_initial_max_streams_bidi(4);
+        config
+    }
+
+    fn collect_stream_ids(tree: &DataTokenTree) -> Vec<u64> {
+        let mut tree = tree.clone();
+        let mut ids = Vec::new();
+        while let Some((_, tok)) = tree.pop_front() {
+            if let DataToken::Stream { stream_id, .. } = tok {
+                ids.push(stream_id);
+            }
+        }
+        ids
+    }
+
+    #[test]
+    fn test_saecf_schedule_no_streams_is_ok() {
+        let mut config = make_test_config();
+        let mut pipe = crate::testing::Pipe::with_config(&mut config).unwrap();
+        pipe.handshake().unwrap();
+
+        let mut scheduler = SAECF::default();
+        let mut state = crate::scheduler::MPConnState::new(&mut pipe.client);
+
+        assert_eq!(state.paths.len(), 1);
+        assert_eq!(scheduler.schedule(&mut state), Ok(()));
+
+        // No streams carry data, so `ecf` returns None on the first iteration
+        // and the main scheduling loop exits without pushing any token.
+        for (_, path) in state.paths.iter() {
+            assert!(
+                path.token_queue.epochs().is_empty(),
+                "expected empty token queue, got {}",
+                path.token_queue
+            );
+        }
+    }
+
+    #[test]
+    fn test_saecf_schedule_fills_fastest_path() {
+        let mut config = make_test_config();
+        let mut pipe = crate::testing::Pipe::with_config(&mut config).unwrap();
+        pipe.handshake().unwrap();
+
+        // Enough buffered data that we expect multiple tokens to fit into the
+        // fastest path's congestion window.
+        pipe.client.stream_send(0, &[0u8; 10_000], false).unwrap();
+
+        let mut scheduler = SAECF::default();
+        let mut state = crate::scheduler::MPConnState::new(&mut pipe.client);
+
+        assert_eq!(state.paths.len(), 1);
+        assert_eq!(scheduler.schedule(&mut state), Ok(()));
+
+        let path = state.paths.values().next().unwrap();
+        let ids = collect_stream_ids(&path.token_queue);
+
+        assert!(
+            !ids.is_empty(),
+            "expected tokens on fastest path, got {}",
+            path.token_queue
+        );
+        for id in &ids {
+            assert_eq!(*id, 0, "unexpected stream id {id} in {ids:?}");
+        }
+        assert!(ids.len() > 10);
+        assert_eq!(scheduler.prev_stream_id, 0);
+
+        // The scheduling loop stops once pf can't fit another packet: the
+        // remaining headroom must be below one MTU of application bytes.
+        let room =
+            path.max_datagram_size as isize - path.packet_overhead as isize;
+        assert!(path.cwnd_available < room);
+    }
+
+    #[test]
+    fn test_saecf_schedule_round_robin_across_streams() {
+        let mut config = make_test_config();
+        let mut pipe = crate::testing::Pipe::with_config(&mut config).unwrap();
+        pipe.handshake().unwrap();
+
+        // Three client-initiated bidi streams: ids 0, 4, 8.
+        pipe.client.stream_send(0, &[0u8; 500], false).unwrap();
+        pipe.client.stream_send(4, &[0u8; 500], false).unwrap();
+        pipe.client.stream_send(8, &[0u8; 500], false).unwrap();
+
+        let mut scheduler = SAECF::default();
+        let mut state = crate::scheduler::MPConnState::new(&mut pipe.client);
+
+        assert_eq!(state.paths.len(), 1);
+        assert_eq!(scheduler.schedule(&mut state), Ok(()));
+
+        let path = state.paths.values().next().unwrap();
+        let ids = collect_stream_ids(&path.token_queue);
+
+        assert!(
+            ids.len() >= 3,
+            "expected at least one token per stream, got {:?}",
+            ids
+        );
+
+        // Default `prev_stream_id` is 0, so the round-robin scan starts just
+        // past id 0 and visits streams in order 4, 8, 0.
+        assert_eq!(&ids[..3], &[4u64, 8, 0]);
+        assert_eq!(scheduler.prev_stream_id, ids[ids.len() - 1]);
+    }
+}
