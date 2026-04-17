@@ -120,10 +120,14 @@ pub enum FrameSchedulerAlgo {
     ECF,
     /// The Stream-Aware ECF frame scheduler
     SAECF,
-    /// Reinjects a selected stream early.
+    /// Schedulet. Reinjects a selected stream early.
     ReinjectStream(u64),
-    /// Redundantly sends frames of a selected stream.
+    /// Schedlet. Redundantly sends frames of a selected stream.
     RedundantStream(u64),
+    /// Schedlet. Sends control frames on the fastest path.
+    CFFast,
+    /// Schedlet. Sends ACKs on the corresponding path.
+    ACKSamePath,
 }
 
 impl std::str::FromStr for FrameSchedulerAlgo {
@@ -154,6 +158,8 @@ impl std::str::FromStr for FrameSchedulerAlgo {
                     .map_err(|_| crate::Error::MultipathScheduler)?;
                 Ok(RedundantStream(sid))
             },
+            "cffast" => Ok(CFFast),
+            "acksamepath" => Ok(ACKSamePath),
             _ => Err(crate::Error::MultipathScheduler),
         }
     }
@@ -172,6 +178,8 @@ impl std::fmt::Display for FrameSchedulerAlgo {
             SAECF => write!(f, "SA-ECF"),
             ReinjectStream(sid) => write!(f, "ReinjectStream-{sid}"),
             RedundantStream(sid) => write!(f, "RedundantStream-{sid}"),
+            CFFast => write!(f, "CFFast"),
+            ACKSamePath => write!(f, "ACKSamePath"),
         }
     }
 }
@@ -312,6 +320,12 @@ impl From<FrameSchedulerAlgo> for SchedulerImpl {
             FrameSchedulerAlgo::RedundantStream(sid) => SchedulerImpl::Frame(
                 Box::new(redundantstream::RedundantStream::new(sid)),
             ),
+            FrameSchedulerAlgo::CFFast => {
+                SchedulerImpl::Frame(Box::new(cffast::CFFast::default()))
+            },
+            FrameSchedulerAlgo::ACKSamePath => SchedulerImpl::Frame(Box::new(
+                acksamepath::ACKSamePath::default(),
+            )),
         }
     }
 }
@@ -344,6 +358,8 @@ mod saecf;
 mod redundantstream;
 mod reinjectstream;
 // mod proxy;
+mod acksamepath;
+mod cffast;
 mod roundrobin;
 
 // --- Packet scheduler definitions ---
@@ -1105,34 +1121,33 @@ impl<'a> MPConnState<'a> {
                 path.cwnd_available =
                     path.cwnd_available.saturating_sub(token_size);
 
-                let (prev_bytes_pending, bytes_pending) = if let Some(stream) =
-                    self.streams.get_mut(&stream_id)
-                {
-                    if let Some((start, end)) = match (offset, length) {
-                        (None, None) => None, // estimation only since unknown length
-                        (None, Some(_length)) => None, // estimation
-                        (Some(_offset), None) => None, // length is estimation
-                        (Some(offset), Some(length)) => {
-                            Some((*offset, offset + *length as u64))
-                        },
-                    } {
-                        stream
-                            .explicit_pending_ranges
-                            .borrow_mut()
-                            .insert(start, end);
-                    }
+                let (prev_bytes_pending, bytes_pending) =
+                    if let Some(stream) = self.streams.get_mut(&stream_id) {
+                        if let Some((start, end)) = match (offset, length) {
+                            (None, None) => None, // estimation only since unknown length
+                            (None, Some(_length)) => None, // estimation
+                            (Some(_offset), None) => None, // length is estimation
+                            (Some(offset), Some(length)) => {
+                                Some((*offset, offset + *length as u64))
+                            },
+                        } {
+                            stream
+                                .explicit_pending_ranges
+                                .borrow_mut()
+                                .insert(start, end);
+                        }
 
-                    let prev_bytes_pending = stream.bytes_pending.get();
-                    stream
-                        .bytes_pending
-                        .update(|b| b.saturating_add(token_size as u64));
-                    (prev_bytes_pending, stream.bytes_pending.get())
-                } else {
-                    debug!(
+                        let prev_bytes_pending = stream.bytes_pending.get();
+                        stream
+                            .bytes_pending
+                            .update(|b| b.saturating_add(token_size as u64));
+                        (prev_bytes_pending, stream.bytes_pending.get())
+                    } else {
+                        debug!(
                         "update_state_with_token: stream {stream_id} not found"
                     );
-                    (0, 0)
-                };
+                        (0, 0)
+                    };
 
                 trace!("Updated state with {token}: cwnd_av={}->{}, bytes_pending={}->{}",
                     prev_cwnd_av, path.cwnd_available,
