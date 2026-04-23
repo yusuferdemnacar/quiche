@@ -9,10 +9,10 @@ use crate::{
 
 use super::FrameScheduler;
 
-///
 #[derive(Debug)]
 pub struct Redundant {
     // (pid where frame has been sent on, stream id, stream range)
+    #[allow(dead_code)]
     send_redundantly: VecDeque<(usize, u64, MPStreamRange)>,
     // Sum of data in needs_redundancy
     known_streams: HashSet<u64>,
@@ -43,7 +43,7 @@ impl FrameScheduler for Redundant {
 
         // Schedule control frames on the fastest path that has cwnd available (or on the fastest path)
         let no_path_has_cwnd =
-            ordered_pids.iter().find(|(_, cwnd_av)| *cwnd_av).is_none();
+            !ordered_pids.iter().any(|(_, cwnd_av)| *cwnd_av);
         for (pid, cwnd_av) in ordered_pids.iter() {
             // Send the control frames on the path with free cwnd or one the fastest path.
             if *cwnd_av || no_path_has_cwnd {

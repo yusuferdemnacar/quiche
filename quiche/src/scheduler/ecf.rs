@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fmt::Debug, rc::Rc, result};
+use std::{collections::BTreeMap, rc::Rc};
 
 use crate::{
     scheduler::{
@@ -34,7 +34,7 @@ impl super::FrameScheduler for ECF {
             epoch += 1;
             let pf = state.paths.get(&pf_pid).unwrap();
             let ps = ps_pid.map(|pid| state.paths.get(&pid).unwrap());
-            let result = self.ecf(&state.streams, self.prev_stream_id, &pf, &ps);
+            let result = self.ecf(&state.streams, self.prev_stream_id, pf, &ps);
 
             if log_enabled!(log::Level::Trace) {
                 let ps_str = match ps {
@@ -73,7 +73,7 @@ impl super::FrameScheduler for ECF {
     }
 }
 
-impl<'a> ECF {
+impl ECF {
     fn pf_pid(&self, state: &MPConnState) -> crate::Result<usize> {
         state
             .paths
@@ -91,17 +91,6 @@ impl<'a> ECF {
             .filter(|(pid, _)| pf_pid != **pid)
             .min_by(|a, b| a.1.rtt().cmp(&b.1.rtt()))
             .map(|(pid, _)| *pid)
-    }
-
-    fn streams(
-        &self, state: &MPConnState<'a>,
-    ) -> BTreeMap<u64, Rc<MPStream<'a>>> {
-        state
-            .streams
-            .iter()
-            .filter(|(_, s)| s.buffered() > 0)
-            .map(|(k, v)| (*k, v.clone()))
-            .collect()
     }
 
     fn ecf(
@@ -144,15 +133,15 @@ impl<'a> ECF {
             {
                 trace!("ECF: waits for pf: {n}*pf_rtt < {}*ps_rtt", 1 + beta);
                 self.waiting = true;
-                return None;
+                None
             } else {
                 trace!("ECF: uses ps [A]");
-                return Some((ps.id(), stream.id()));
+                Some((ps.id(), stream.id()))
             }
         } else {
             trace!("ECF: uses ps [B]");
             self.waiting = false;
-            return Some((ps.id(), stream.id()));
+            Some((ps.id(), stream.id()))
         }
     }
 }

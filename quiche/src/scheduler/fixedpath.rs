@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use itertools::Itertools;
 
+#[allow(dead_code)]
 #[derive(Debug, Default)]
 pub struct FixedPath {
     stream_mapping: HashMap<u64, usize>,
@@ -16,15 +17,15 @@ impl super::FrameScheduler for FixedPath {
         let mut map_path_streams: HashMap<usize, Vec<u64>> = state
             .paths
             .iter()
-            .filter(|(path_id, p)| p.pto_count() == 0)
+            .filter(|(_path_id, p)| p.pto_count() == 0)
             .map(|(path_id, _)| (*path_id, vec![]))
             .collect();
 
         // get all streams and process them round-robin; assign L * 5 or so per stream
         let mappings = state
             .streams
-            .iter()
-            .map(|(stream_id, _)| {
+            .keys()
+            .map(|stream_id| {
                 (*stream_id, self.stream_mapping.get(stream_id).copied())
             })
             .sorted_by_key(|(_, path)| *path)
@@ -45,10 +46,10 @@ impl super::FrameScheduler for FixedPath {
                         },
                         // Process new streams that are yet unassigned
                         None => {
-                            let path_max_streams = map_path_streams
+                            let _path_max_streams = map_path_streams
                                 .iter()
                                 .max_by_key(|(_, stream_ids)| stream_ids.len());
-                            for (path_id, stream_ids) in map_path_streams
+                            for (_path_id, _stream_ids) in map_path_streams
                                 .iter_mut()
                                 .sorted_by_key(|(_, stream_ids)| stream_ids.len())
                             {
@@ -65,6 +66,7 @@ impl super::FrameScheduler for FixedPath {
     }
 }
 
+#[allow(dead_code)]
 fn path_has_pto(conn: &crate::Connection, pid: usize) -> bool {
     conn.paths.get(pid).unwrap().recovery.pto_count > 0
 }

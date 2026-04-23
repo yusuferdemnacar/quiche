@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    fmt::Debug,
     rc::Rc,
 };
 
@@ -43,7 +42,7 @@ impl super::FrameScheduler for SAECF {
             level += 1;
             let pf = state.paths.get(&pf_pid).unwrap();
             let ps = ps_pid.map(|pid| state.paths.get(&pid).unwrap());
-            let result = self.ecf(&state.streams, self.prev_stream_id, &pf, &ps);
+            let result = self.ecf(&state.streams, self.prev_stream_id, pf, &ps);
             if log_enabled!(log::Level::Trace) {
                 let ps_str = match ps {
                     Some(ref v) => format!("Some({v})"),
@@ -79,7 +78,7 @@ impl super::FrameScheduler for SAECF {
     }
 }
 
-impl<'a> SAECF {
+impl SAECF {
     fn pf_pid(&self, state: &MPConnState) -> crate::Result<usize> {
         state
             .paths
@@ -97,16 +96,6 @@ impl<'a> SAECF {
             .filter(|(pid, _)| pf_pid != **pid)
             .min_by(|a, b| a.1.rtt().cmp(&b.1.rtt()))
             .map(|(pid, _)| *pid)
-    }
-
-    fn streams(
-        &self, state: &MPConnState<'a>,
-    ) -> BTreeMap<u64, Rc<MPStream<'a>>> {
-        state.streams
-            .iter()
-            .filter(|(_, s)| s.buffered() > 0)
-            .map(|(&k, v)| (k, v.clone()))
-            .collect()
     }
 
     fn ecf(

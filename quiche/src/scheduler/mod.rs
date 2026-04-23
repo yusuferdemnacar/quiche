@@ -1,35 +1,18 @@
 //! # Multipath Schedulers
 //!
-use itertools::Itertools;
-
-use crate::frame;
-use crate::frame::Frame;
-use crate::packet;
 use crate::packet::Epoch;
 use crate::path::Path;
-use crate::rand;
 pub use connstate::{
     DataToken, TokenQueue, MPConnState, MPInflightFrame,
     MPPath, MPStream, MPStreamRange, RangeSet,
 };
-use crate::stream::Stream;
 use crate::Connection;
-use crate::Error;
 use crate::Result;
 use crate::SendInfo;
 use crate::SendInstructions;
-use crate::Type;
 
-use std::cell::Cell;
-use std::cell::RefCell;
-use std::cmp;
-use std::collections::BTreeMap;
-use std::collections::HashMap;
-use std::collections::VecDeque;
-use std::convert::TryInto;
 use std::fmt::Debug;
 use std::net::SocketAddr;
-use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
 

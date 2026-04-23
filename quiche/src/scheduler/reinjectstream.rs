@@ -83,10 +83,7 @@ impl super::FrameScheduler for ReinjectStream {
                     self.path_prev_check.get(pid).unwrap_or(&default_prev_sent);
                 let iter = p
                     .inflight_rev()
-                    .take_while(move |f| {
-                        let res = f.time_sent > *prev_sent;
-                        res
-                    })
+                    .take_while(move |f| f.time_sent > *prev_sent)
                     .filter_map(move |f| match &f.frame {
                         frame::Frame::StreamHeader {
                             stream_id,
@@ -116,7 +113,7 @@ impl super::FrameScheduler for ReinjectStream {
         for (pid, time_sent, element) in newly_inflight {
             // Track which stream ranges have been sent on this stream
             let path_sent = self.path_sent.entry(pid).or_default();
-            path_sent.insert(element.off, element.off + element.len as u64);
+            path_sent.insert(element.off, element.off + element.len);
 
             self.inflight.push(element);
 
@@ -144,15 +141,15 @@ impl super::FrameScheduler for ReinjectStream {
             }
 
             // The frame should have been ACKed and should be reinjected now
-            if !acked.contains_range(off, off + len as u64) {
+            if !acked.contains_range(off, off + len) {
                 for pid in &ordered_pids {
                     let path_sent = self.path_sent.entry(*pid).or_default();
                     let contains =
-                        path_sent.contains_range(off, off + len as u64);
+                        path_sent.contains_range(off, off + len);
                     if !contains {
                         // Immediately mark as sent on this path to avoid multiple reinjections
                         // of the same range before it actually becomes in-flight.
-                        path_sent.insert(off, off + len as u64);
+                        path_sent.insert(off, off + len);
 
                         let token = DataToken::Stream {
                             stream_id: target_stream_id,
@@ -352,7 +349,7 @@ mod tests {
         for (pid, p) in state.paths.iter_mut() {
             assert!(
                 p.token_queue.smallest_available_level().is_none(),
-                "Path {pid} data_queue should be empty after ACK"
+                "Path {} data_queue should be empty after ACK", pid,
             );
         }
     }

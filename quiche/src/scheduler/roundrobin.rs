@@ -159,7 +159,11 @@ impl super::FrameScheduler for RoundRobin {
                 .append(&mut state.unassigned_control_frames);
 
             // Return once no stream with buffered data remains
-            let stream_id = state.highest_prio_stream().ok_or(Error::Done)?;
+            let stream_id = state
+                .stream_prio_iter()
+                .find(|s| s.buffered() > 0)
+                .map(|s| s.id())
+                .ok_or(Error::Done)?;
 
             let token = DataToken::Stream {
                 stream_id,

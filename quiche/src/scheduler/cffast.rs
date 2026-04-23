@@ -19,7 +19,7 @@ impl super::FrameScheduler for CFFast {
             .paths
             .iter()
             .sorted_by_key(|(_, p)| p.rtt())
-            .map(|(pid, p)| *pid)
+            .map(|(pid, _p)| *pid)
             .collect();
 
         // Only leave zero-size control frames (if alone in a packete) in state.unassigned_control_frames

@@ -1,5 +1,3 @@
-use itertools::Itertools;
-
 use crate::{scheduler::DataToken, Error};
 
 /// A frame scheduler that redundantly sends frames of one specific stream on
@@ -74,7 +72,7 @@ impl super::FrameScheduler for RedundantStream {
                 path.token_queue
                     .iter_level(0)
                     .map(|mut it| {
-                        it.find(|(_, t)| match t {
+                        !it.any(|(_, t)| match t {
                             DataToken::Stream {
                                 stream_id,
                                 offset,
@@ -86,8 +84,6 @@ impl super::FrameScheduler for RedundantStream {
                             },
                             DataToken::Dgram { .. } => false,
                         })
-                        // If no such token on level 0 was found, it needs to be inserted
-                        .is_none()
                     })
                     // If level 0 has no tokens, the token needs to be inserted
                     .unwrap_or(true)

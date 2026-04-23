@@ -164,7 +164,7 @@ impl super::FrameScheduler for MinRTT {
         // Schedule control frames on the fastest path that has cwnd available
         // (or on the fastest path)
         let no_path_has_cwnd =
-            ordered_pids.iter().find(|(_, cwnd_av)| *cwnd_av).is_none();
+            !ordered_pids.iter().any(|(_, cwnd_av)| *cwnd_av);
         for (pid, cwnd_av) in ordered_pids.iter() {
             // Send the control frames on the path with free cwnd or one the fastest path.
             if *cwnd_av || no_path_has_cwnd {
@@ -184,8 +184,7 @@ impl super::FrameScheduler for MinRTT {
             .iter()
             .map(|(pid, _)| *pid)
             .zip(self.pid_order.iter())
-            .find(|(pid_a, pid_b)| pid_a != *pid_b)
-            .is_some();
+            .any(|(pid_a, pid_b)| pid_a != *pid_b);
 
         let stream_ids: HashSet<_> = state.streams.keys().copied().collect();
         let streams_unchanged = self.known_streams.is_superset(&stream_ids);

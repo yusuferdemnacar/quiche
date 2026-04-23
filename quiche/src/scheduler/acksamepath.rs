@@ -11,7 +11,7 @@ impl super::FrameScheduler for ACKSamePath {
     fn schedule(
         &mut self, state: &mut crate::scheduler::MPConnState,
     ) -> crate::Result<()> {
-        let pids: Vec<_> = state.paths.iter().map(|(pid, p)| *pid).collect();
+        let pids: Vec<_> = state.paths.keys().copied().collect();
 
         let mut wrong_acks = VecDeque::new();
         for pid in pids {

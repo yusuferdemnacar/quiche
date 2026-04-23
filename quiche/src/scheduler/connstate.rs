@@ -55,7 +55,7 @@ pub enum DataToken {
 
     /// Generates QUIC DATAGRAM frames.
     Dgram {
-        ///
+        /// Optional datagram id.
         id: Option<u64>,
     },
 }
@@ -89,7 +89,7 @@ impl std::fmt::Display for DataToken {
     }
 }
 
-///
+/// Snapshot of the multipath connection state used for scheduling decisions.
 #[derive(Default)]
 pub struct MPConnState<'a> {
     /// Map containing all active (validated and post-handshake) paths.
@@ -105,11 +105,14 @@ pub struct MPConnState<'a> {
     // pub datagrams:
 
     // Wrapping in option to ease tests
+    #[allow(clippy::redundant_allocation)]
     conn: Option<Rc<&'a mut Connection>>,
 
     /// MAX_DATA fetched from quiche (ground truth): the maximum sum of all stream offset.
+    #[allow(dead_code)]
     max_data: u64,
     // Static. The number of bytes that can still be sent on streams until `max_data` is reached.
+    #[allow(dead_code)]
     max_data_capacity: u64,
     // max_data_available: i64,
     // max_data_consumed: u64       // sum of highest offsets across all streams
@@ -197,11 +200,11 @@ impl<'a> MPConnState<'a> {
     #[deprecated = "replace with use of stream_prio_iter"]
     pub fn highest_prio_stream(&self) -> Option<u64> {
         self.stream_prio_iter()
-            .filter(|s| s.buffered.get() > 0) // TODO: consider incremental
-            .next()
+            .find(|s| s.buffered.get() > 0) // TODO: consider incremental
             .map(|s| s.id)
     }
 
+    /// Returns all streams in priority order (highest priority first).
     pub fn stream_prio_iter(&self) -> impl Iterator<Item = Rc<MPStream<'_>>> {
         self.streams
             .iter()
@@ -214,9 +217,9 @@ impl<'a> MPConnState<'a> {
         &self,
     ) -> HashMap<usize, Vec<Rc<MPStream<'a>>>> {
         self.streams
-            .iter()
-            // .filter(|(_, s)| s.buffered.get() > 0)
-            .map(|(_, s)| (s.prio_sum(), s.clone()))
+            .values()
+            // .filter(|s| s.buffered.get() > 0)
+            .map(|s| (s.prio_sum(), s.clone()))
             .into_group_map()
     }
 
@@ -270,13 +273,13 @@ impl<'a> MPConnState<'a> {
                     path.cwnd_available.saturating_sub(token_size);
 
                 let (prev_bytes_pending, bytes_pending) =
-                    if let Some(stream) = self.streams.get_mut(&stream_id) {
+                    if let Some(stream) = self.streams.get_mut(stream_id) {
                         if let Some((start, end)) = match (offset, length) {
                             (None, None) => None, // estimation only since unknown length
                             (None, Some(_length)) => None, // estimation
                             (Some(_offset), None) => None, // length is estimation
                             (Some(offset), Some(length)) => {
-                                Some((*offset, offset + *length as u64))
+                                Some((*offset, offset + *length))
                             },
                         } {
                             stream
@@ -286,9 +289,9 @@ impl<'a> MPConnState<'a> {
                         }
 
                         let prev_bytes_pending = stream.bytes_pending.get();
-                        stream
-                            .bytes_pending
-                            .update(|b| b.saturating_add(token_size as u64));
+                        stream.bytes_pending.set(
+                            stream.bytes_pending.get().saturating_add(token_size as u64),
+                        );
                         (prev_bytes_pending, stream.bytes_pending.get())
                     } else {
                         debug!(
@@ -321,18 +324,17 @@ impl<'a> MPConnState<'a> {
     /// Checks if all control frames don't count as in-flight (and against the cwnd)
     /// if they are the only frames of the packet.
     pub fn control_frames_zero_size(&self) -> bool {
-        self.unassigned_control_frames
+        !self.unassigned_control_frames
             .iter()
-            .find(|frame| match frame {
+            .any(|frame| !matches!(frame,
                 Frame::ACK { .. }
                 | Frame::ACKMP { .. }
                 | Frame::ConnectionClose { .. }
-                | Frame::ApplicationClose { .. } => false,
-                _ => true,
-            })
-            .is_none()
+                | Frame::ApplicationClose { .. }
+            ))
     }
 
+    /// Resets path-specific control frame queues, returning all non-path-specific frames to the unassigned pool.
     pub fn clear_frame_queue(&mut self) {
         let mut unassigned_control_frames = VecDeque::new();
         for (_, p) in self.paths.iter_mut() {
@@ -353,6 +355,7 @@ impl<'a> MPConnState<'a> {
             .append(&mut unassigned_control_frames);
     }
 
+    /// Clears all token queues on all paths and resets the estimated cwnd and stream pending bytes.
     pub fn clear_token_queue(&mut self) {
         for (_, p) in self.paths.iter_mut() {
             p.token_queue.clear();
@@ -366,16 +369,16 @@ impl<'a> MPConnState<'a> {
         }
     }
 
+    /// Iterates over unassigned control frames that do not count as in-flight (e.g. ACKs).
     pub fn zero_size_control_frames(&self) -> impl Iterator<Item = &Frame> {
         self.unassigned_control_frames
             .iter()
-            .filter(|frame| match frame {
+            .filter(|frame| matches!(frame,
                 Frame::ACK { .. }
                 | Frame::ACKMP { .. }
                 | Frame::ConnectionClose { .. }
-                | Frame::ApplicationClose { .. } => true,
-                _ => false,
-            })
+                | Frame::ApplicationClose { .. }
+            ))
     }
 
     /// Persists the scheduling decisions to the QUIC state
@@ -395,7 +398,7 @@ impl<'a> MPConnState<'a> {
     }
 }
 
-///
+/// Scheduler view of a single path.
 #[derive(Clone)]
 pub struct MPPath<'a> {
     /// The path id ("space identifier").
@@ -427,6 +430,7 @@ pub struct MPPath<'a> {
     pub control_queue: VecDeque<Frame>,
 
     // Wrapped in Option so that Rc can be dropped before finalize() is called with the mutable conn
+    #[allow(clippy::redundant_allocation)]
     conn: Option<Rc<&'a mut Connection>>,
 
     /// Static per-packet overhead estimation
@@ -463,6 +467,7 @@ impl std::fmt::Display for MPPath<'_> {
 }
 
 impl<'a> MPPath<'a> {
+    #[allow(clippy::redundant_allocation)]
     fn new(
         id: usize, conn: Rc<&'a mut Connection>, token_queue: TokenQueue,
         control_queue: VecDeque<Frame>,
@@ -513,38 +518,47 @@ impl<'a> MPPath<'a> {
         }
     }
 
+    /// Returns the path identifier ("space identifier").
     pub fn id(&self) -> usize {
         self.id
     }
 
+    /// Returns the congestion window size in bytes.
     pub fn cwnd(&self) -> usize {
         self.cwnd
     }
 
+    /// Returns the number of bytes unoccupied in the congestion window.
     pub fn cwnd_capacity(&self) -> usize {
         self.cwnd_capacity
     }
 
+    /// Returns the smoothed RTT of the path.
     pub fn rtt(&self) -> Duration {
         self.rtt
     }
 
+    /// Returns the RTT variance of the path.
     pub fn rttvar(&self) -> Duration {
         self.rttvar
     }
 
+    /// Returns the current PTO count.
     pub fn pto_count(&self) -> u32 {
         self.pto_count
     }
 
+    /// Returns the estimated remaining congestion window after queued tokens.
     pub fn cwnd_available(&self) -> isize {
         self.cwnd_available
     }
 
+    /// Returns the maximum datagram size used for cwnd estimation.
     pub fn max_datagram_size(&self) -> usize {
         self.max_datagram_size
     }
 
+    /// Returns the per-packet byte overhead estimate.
     pub fn packet_overhead(&self) -> usize {
         self.packet_overhead
     }
@@ -595,26 +609,32 @@ impl<'a> MPPath<'a> {
 
 #[cfg(test)]
 impl<'a> MPPath<'a> {
+    /// Manually change the RTT.
     pub fn set_rtt(&mut self, rtt: Duration) {
         self.rtt = rtt
     }
 
+    /// Manually change rttvar.
     pub fn set_rttvar(&mut self, rttvar: Duration) {
         self.rttvar = rttvar;
     }
 
+    /// Manually change the cwnd_capacity and reset cwnd_available.
     pub fn set_cwnd_capacity(&mut self, cwnd_capacity: usize) {
         self.cwnd_capacity = cwnd_capacity;
         self.cwnd_available = cwnd_capacity as isize;
     }
 }
 
+/// An in-flight frame together with the time it was sent.
 pub struct MPInflightFrame {
+    /// The frame that is currently in-flight.
     pub frame: frame::Frame,
+    /// The time at which the frame was sent.
     pub time_sent: Instant,
 }
 
-///
+/// Scheduler view of a single stream.
 #[derive(Clone)]
 pub struct MPStream<'a> {
     id: u64,
@@ -626,6 +646,7 @@ pub struct MPStream<'a> {
     bytes_pending: Cell<u64>,
 
     /// The stream offset limit set by flow control.
+    #[allow(dead_code)]
     max_stream_data: u64,
 
     /// Priority of the stream
@@ -633,9 +654,11 @@ pub struct MPStream<'a> {
     incremental: bool,
 
     /// Using Option to ease testing
+    #[allow(clippy::redundant_allocation)]
     conn: Rc<&'a mut Connection>,
 
     /// Byte ranges that need to be sent (either as retransmissions after loss or unsent).
+    #[allow(dead_code)]
     ranges: RangeSet,
 
     /// Dynamic. Byte ranges covered by queued tokens that have offset and length specified.
@@ -644,7 +667,7 @@ pub struct MPStream<'a> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-///
+/// A contiguous byte range of a stream (offset, length).
 pub struct MPStreamRange {
     off: u64,
     len: u64,
@@ -667,6 +690,7 @@ impl std::fmt::Display for MPStream<'_> {
 }
 
 impl<'a> MPStream<'a> {
+    #[allow(clippy::redundant_allocation)]
     fn new(
         id: u64, stream: &Stream, conn: Rc<&'a mut Connection>,
     ) -> MPStream<'a> {
@@ -683,14 +707,17 @@ impl<'a> MPStream<'a> {
         }
     }
 
+    /// Returns the stream identifier.
     pub fn id(&self) -> u64 {
         self.id
     }
 
+    /// Returns the number of bytes queued for sending (retransmissions + unsent data).
     pub fn buffered(&self) -> u64 {
         self.buffered.get()
     }
 
+    /// Returns the number of bytes covered by queued tokens.
     pub fn bytes_pending(&self) -> u64 {
         self.bytes_pending.get()
     }
@@ -733,6 +760,7 @@ impl<'a> MPStream<'a> {
         set
     }
 
+    /// Returns the set of byte ranges that have been acknowledged by the peer.
     pub fn acked(&self) -> RangeSet {
         let stream = self.conn.as_ref().streams.get(self.id).unwrap();
         let mut set = RangeSet::new();
@@ -818,13 +846,19 @@ impl std::fmt::Display for TokenQueue {
     }
 }
 
-impl TokenQueue {
-    /// Creates a new, empty [`TokenQueue`] with the global availability flag set to `true`.
-    pub fn new() -> Self {
+impl Default for TokenQueue {
+    fn default() -> Self {
         Self {
             tree: Default::default(),
             available: true,
         }
+    }
+}
+
+impl TokenQueue {
+    /// Creates a new, empty [`TokenQueue`] with the global availability flag set to `true`.
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Appends `token` to the back of `level`'s queue, marked as available.
@@ -893,9 +927,7 @@ impl TokenQueue {
 
         self.tree
             .iter()
-            .find(|(_, tokens)| {
-                tokens.iter().find(|(available, _)| *available).is_some()
-            })
+            .find(|(_, tokens)| tokens.iter().any(|(available, _)| *available))
             .map(|(level, _)| *level)
     }
 
@@ -952,6 +984,7 @@ impl TokenQueue {
         Ok(())
     }
 
+    /// Returns an iterator over all tokens at `level`, or `None` if the level does not exist.
     pub fn iter_level(
         &self, level: usize,
     ) -> Option<impl Iterator<Item = &(bool, DataToken)>> {
@@ -972,6 +1005,7 @@ impl RangeSet {
         Self { ranges: Vec::new() }
     }
 
+    /// Removes all ranges.
     pub fn clear(&mut self) {
         self.ranges.clear()
     }
@@ -1108,7 +1142,6 @@ impl RangeSet {
     }
 }
 
-///
 fn get_path_specific_control_frames(
     conn: &mut Connection, pid: usize, pkt_type: packet::Type,
     frames: &mut VecDeque<frame::Frame>,
