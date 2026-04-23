@@ -146,7 +146,7 @@ impl super::FrameScheduler for RoundRobin {
             // let pid = state.next_path_roundrobin(self.prev_pid).ok_or(Error::Done)?;
             let cf_allowed = state.control_frames_zero_size();
             let path = state.paths.get_mut(&pid).unwrap();
-            if path.cwnd_capacity == 0 {
+            if path.cwnd_capacity() == 0 {
                 if cf_allowed {
                     path.control_queue
                         .append(&mut state.unassigned_control_frames);

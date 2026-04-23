@@ -58,9 +58,9 @@ impl super::FrameScheduler for ECF {
 
                 state.push_back_token(pid, epoch, token)?;
                 let path = state.paths.get(&pid).unwrap();
-                if path.cwnd_available <= 0
+                if path.cwnd_available() <= 0
                     && ps_pid.is_some()
-                    && ps_pid.unwrap() == path.id
+                    && ps_pid.unwrap() == path.id()
                 {
                     ps_pid = self.ps_pid(state, pf_pid);
                 }
@@ -120,7 +120,7 @@ impl<'a> ECF {
         state
             .paths
             .iter()
-            .min_by(|a, b| a.1.rtt.cmp(&b.1.rtt))
+            .min_by(|a, b| a.1.rtt().cmp(&b.1.rtt()))
             .map(|(pid, _)| *pid)
             .ok_or(Error::Done)
     }
@@ -129,9 +129,9 @@ impl<'a> ECF {
         state
             .paths
             .iter()
-            .filter(|(_, p)| p.cwnd_available > 0)
+            .filter(|(_, p)| p.cwnd_available() > 0)
             .filter(|(pid, _)| pf_pid != **pid)
-            .min_by(|a, b| a.1.rtt.cmp(&b.1.rtt))
+            .min_by(|a, b| a.1.rtt().cmp(&b.1.rtt()))
             .map(|(pid, _)| *pid)
     }
 
@@ -141,7 +141,7 @@ impl<'a> ECF {
         state
             .streams
             .iter()
-            .filter(|(_, s)| s.buffered.get() > 0)
+            .filter(|(_, s)| s.buffered() > 0)
             .map(|(k, v)| (*k, v.clone()))
             .collect()
     }
@@ -160,8 +160,8 @@ impl<'a> ECF {
             None => streams.first_key_value()?.1,
         };
 
-        if pf.cwnd_available > 0 {
-            return Some((pf.id, stream.id));
+        if pf.cwnd_available() > 0 {
+            return Some((pf.id(), stream.id()));
         }
 
         if ps.is_none() {
@@ -170,18 +170,18 @@ impl<'a> ECF {
         let ps = ps.unwrap();
 
         // Total data left to send (Connection-level for ECF)
-        let k: u64 = streams.values().map(|s| s.buffered.get()).sum();
+        let k: u64 = streams.values().map(|s| s.buffered()).sum();
 
         // Maximum of the rttvars
-        let delta = std::cmp::max(pf.rttvar, ps.rttvar).as_micros() as u64;
+        let delta = std::cmp::max(pf.rttvar(), ps.rttvar()).as_micros() as u64;
 
-        let n = 1 + (k / pf.cwnd as u64);
+        let n = 1 + (k / pf.cwnd() as u64);
         let beta = if self.waiting { 4 } else { 0 };
-        let pf_rtt = pf.rtt.as_micros() as u64;
-        let ps_rtt = ps.rtt.as_micros() as u64;
+        let pf_rtt = pf.rtt().as_micros() as u64;
+        let ps_rtt = ps.rtt().as_micros() as u64;
 
         if n * pf_rtt < (1 + beta) * (ps_rtt + delta) {
-            if ((k as f64 / ps.cwnd as f64) * ps_rtt as f64) as u64
+            if ((k as f64 / ps.cwnd() as f64) * ps_rtt as f64) as u64
                 >= 2 * pf_rtt + delta
             {
                 trace!("ECF: waits for pf: {n}*pf_rtt < {}*ps_rtt", 1 + beta);
@@ -189,12 +189,12 @@ impl<'a> ECF {
                 return None;
             } else {
                 trace!("ECF: uses ps [A]");
-                return Some((ps.id, stream.id));
+                return Some((ps.id(), stream.id()));
             }
         } else {
             trace!("ECF: uses ps [B]");
             self.waiting = false;
-            return Some((ps.id, stream.id));
+            return Some((ps.id(), stream.id()));
         }
     }
 }

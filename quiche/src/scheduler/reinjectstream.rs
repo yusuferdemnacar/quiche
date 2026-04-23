@@ -69,7 +69,7 @@ impl super::FrameScheduler for ReinjectStream {
         let ordered_pids: Vec<_> = state
             .paths
             .iter()
-            .sorted_by_key(|(_, p)| p.rtt)
+            .sorted_by_key(|(_, p)| p.rtt())
             .map(|(pid, _)| *pid)
             .collect();
         let default_prev_sent = Instant::now() - Duration::from_secs(1);
@@ -94,7 +94,7 @@ impl super::FrameScheduler for ReinjectStream {
                             length,
                             ..
                         } if target_stream_id == *stream_id => {
-                            let check_time = f.time_sent + p.rtt + p.rttvar * 4;
+                            let check_time = f.time_sent + p.rtt() + p.rttvar() * 4;
                             Some((
                                 *pid,
                                 f.time_sent,
@@ -266,10 +266,10 @@ mod tests {
 
         // Ensure path 1 has some cwnd and stable RTT for testing
         for p in state.paths.values_mut() {
-            p.rtt = std::time::Duration::from_millis(100);
-            p.rttvar = std::time::Duration::from_millis(0);
-            if p.id == 1 {
-                p.cwnd_capacity = 1000;
+            p.set_rtt(std::time::Duration::from_millis(100));
+            p.set_rttvar(std::time::Duration::from_millis(0));
+            if p.id() == 1 {
+                p.set_cwnd_capacity(1000);
             }
         }
 
@@ -289,23 +289,24 @@ mod tests {
             "Wheel should be empty after reinjection"
         );
 
-        // Path 1 should have a token in its data_queue
-        todo!()
-        // let p1_state = state.paths.get(&1).unwrap();
-        // assert_eq!(p1_state.token_queue.len(), 1);
-        // match p1_state.token_queue.front() {
-        //     Some(crate::scheduler::DataToken::Stream {
-        //         stream_id: sid,
-        //         offset: off,
-        //         length: len,
-        //         ..
-        //     }) => {
-        //         assert_eq!(*sid, stream_id);
-        //         assert_eq!(*off, Some(0));
-        //         assert_eq!(*len, Some(5));
-        //     },
-        //     _ => panic!("Expected Stream token"),
-        // }
+        // Path 1 should have a Stream token in its token_queue
+        let p1 = state.paths.get_mut(&1).unwrap();
+        let (_, token) = p1
+            .token_queue
+            .pop_front()
+            .expect("Path 1 should have a reinjection token");
+        match token {
+            crate::scheduler::DataToken::Stream {
+                stream_id: sid,
+                offset: off,
+                length: len,
+            } => {
+                assert_eq!(sid, stream_id);
+                assert_eq!(off, Some(0));
+                assert_eq!(len, Some(5));
+            },
+            _ => panic!("Expected Stream token on path 1"),
+        }
     }
 
     #[test]
@@ -348,13 +349,11 @@ mod tests {
 
         // Wheel should be empty, and NO token should be in any data_queue
         assert_eq!(scheduler.inflight.len(), 0);
-        todo!()
-        // for p in state.paths.values() {
-        //     assert!(
-        //         p.token_queue.is_empty(),
-        //         "Path {} data_queue should be empty",
-        //         p.id
-        //     );
-        // }
+        for (pid, p) in state.paths.iter_mut() {
+            assert!(
+                p.token_queue.smallest_available_epoch().is_none(),
+                "Path {pid} data_queue should be empty after ACK"
+            );
+        }
     }
 }

@@ -153,8 +153,8 @@ impl super::FrameScheduler for MinRTT {
         let ordered_pids: Vec<_> = state
             .paths
             .iter()
-            .sorted_by_key(|(_, p)| p.rtt)
-            .map(|(pid, p)| (*pid, p.cwnd_available > 0))
+            .sorted_by_key(|(_, p)| p.rtt())
+            .map(|(pid, p)| (*pid, p.cwnd_available() > 0))
             .collect();
 
         if ordered_pids.is_empty() {
@@ -208,17 +208,21 @@ impl super::FrameScheduler for MinRTT {
 
         let mut epoch = 0;
         for (pid, _) in ordered_pids.iter() {
-            for (_, streams) in state.stream_priority_groups() {
+            for (_, streams) in state
+                .stream_priority_groups()
+                .into_iter()
+                .sorted_by_key(|(prio, _)| *prio)
+            {
                 epoch += 1;
                 for stream in streams.iter() {
                     let token = DataToken::Stream {
-                        stream_id: stream.id,
+                        stream_id: stream.id(),
                         offset: None,
                         length: Some(u64::MAX), // Send until the stream is finished
                     };
                     // Returns new estimated cwnd
                     state.push_back_token(*pid, epoch, token)?;
-                    self.known_streams.insert(stream.id);
+                    self.known_streams.insert(stream.id());
                 }
             }
         }
@@ -238,7 +242,8 @@ impl super::SimulatedPacketScheduler for MinRTT {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scheduler::{DataToken, DataTokenTree, FrameScheduler};
+    use crate::scheduler::FrameScheduler;
+    use crate::scheduler::connstate::DataTokenTree;
     use crate::testing::Pipe;
     use std::time::Duration;
 
@@ -421,9 +426,8 @@ mod tests {
             state1.paths.iter().map(|(p, _)| *p).sorted().collect();
         let path0_pid = pids[0];
         let path1_pid = pids[1];
-        state1.paths.get_mut(&path0_pid).unwrap().rtt =
-            Duration::from_millis(100);
-        state1.paths.get_mut(&path1_pid).unwrap().rtt = Duration::from_millis(20);
+        state1.paths.get_mut(&path0_pid).unwrap().set_rtt(Duration::from_millis(100));
+        state1.paths.get_mut(&path1_pid).unwrap().set_rtt(Duration::from_millis(20));
 
         scheduler.schedule(&mut state1).unwrap();
 
@@ -432,7 +436,7 @@ mod tests {
         let sorted_pids_in_sched: Vec<usize> = state1
             .paths
             .iter()
-            .sorted_by_key(|(_, p)| p.rtt)
+            .sorted_by_key(|(_, p)| p.rtt())
             .map(|(p, _)| *p)
             .collect();
         assert_eq!(scheduler.pid_order, sorted_pids_in_sched);
@@ -463,9 +467,8 @@ mod tests {
         // Second run: nothing changed, so scheduler should do nothing.
         let mut state2 = crate::scheduler::MPConnState::new(&mut pipe.client);
         // We need to apply the same RTT hacks to ensure the state is "unchanged" from the scheduler's perspective
-        state2.paths.get_mut(&path0_pid).unwrap().rtt =
-            Duration::from_millis(100);
-        state2.paths.get_mut(&path1_pid).unwrap().rtt = Duration::from_millis(20);
+        state2.paths.get_mut(&path0_pid).unwrap().set_rtt(Duration::from_millis(100));
+        state2.paths.get_mut(&path1_pid).unwrap().set_rtt(Duration::from_millis(20));
         scheduler.schedule(&mut state2).unwrap();
         assert!(state2
             .paths
@@ -484,14 +487,14 @@ mod tests {
 
         // Third run: make path 0 faster and see if schedule is invalidated.
         let mut state3 = crate::scheduler::MPConnState::new(&mut pipe.client);
-        state3.paths.get_mut(&path0_pid).unwrap().rtt = Duration::from_millis(10);
-        state3.paths.get_mut(&path1_pid).unwrap().rtt = Duration::from_millis(50);
+        state3.paths.get_mut(&path0_pid).unwrap().set_rtt(Duration::from_millis(10));
+        state3.paths.get_mut(&path1_pid).unwrap().set_rtt(Duration::from_millis(50));
         scheduler.schedule(&mut state3).unwrap();
 
         let sorted_pids_in_sched3: Vec<usize> = state3
             .paths
             .iter()
-            .sorted_by_key(|(_, p)| p.rtt)
+            .sorted_by_key(|(_, p)| p.rtt())
             .map(|(p, _)| *p)
             .collect();
         assert_eq!(scheduler.pid_order, sorted_pids_in_sched3);

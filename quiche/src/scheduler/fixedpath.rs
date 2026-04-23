@@ -16,7 +16,7 @@ impl super::FrameScheduler for FixedPath {
         let mut map_path_streams: HashMap<usize, Vec<u64>> = state
             .paths
             .iter()
-            .filter(|(path_id, p)| p.pto_count == 0)
+            .filter(|(path_id, p)| p.pto_count() == 0)
             .map(|(path_id, _)| (*path_id, vec![]))
             .collect();
 

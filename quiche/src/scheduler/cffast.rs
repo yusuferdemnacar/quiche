@@ -18,7 +18,7 @@ impl super::FrameScheduler for CFFast {
         let ordered_pids: Vec<_> = state
             .paths
             .iter()
-            .sorted_by_key(|(_, p)| p.rtt)
+            .sorted_by_key(|(_, p)| p.rtt())
             .map(|(pid, p)| *pid)
             .collect();
 
@@ -42,14 +42,14 @@ impl super::FrameScheduler for CFFast {
         for pid in ordered_pids {
             let path = state.paths.get_mut(&pid).unwrap();
 
-            pid_most_cwnd = max(pid_most_cwnd, Some(path.cwnd_capacity));
+            pid_most_cwnd = max(pid_most_cwnd, Some(path.cwnd_capacity()));
 
             // Assign zero size control frames (e.g. ACKs) to the fastest path; zero_size_cfs is drained.
             path.control_queue
                 .append(&mut state.unassigned_control_frames);
 
             // Account for packet overhead
-            let mut cwnd_available = path.cwnd_capacity as isize - 50;
+            let mut cwnd_available = path.cwnd_capacity() as isize - 50;
             while let Some(f) = ack_eliciting_cfs.pop_front() {
                 cwnd_available -= f.wire_len() as isize;
                 if cwnd_available >= 0 {

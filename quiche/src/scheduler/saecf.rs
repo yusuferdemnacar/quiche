@@ -64,9 +64,9 @@ impl super::FrameScheduler for SAECF {
 
                 // Slow path can't send additional packets -> recompute it
                 let path = state.paths.get(&pid).unwrap();
-                if path.cwnd_available <= 0
+                if path.cwnd_available() <= 0
                     && ps_pid.is_some()
-                    && ps_pid.unwrap() == path.id
+                    && ps_pid.unwrap() == path.id()
                 {
                     ps_pid = self.ps_pid(state, pf_pid);
                 }
@@ -84,7 +84,7 @@ impl<'a> SAECF {
         state
             .paths
             .iter()
-            .min_by(|a, b| a.1.rtt.cmp(&b.1.rtt))
+            .min_by(|a, b| a.1.rtt().cmp(&b.1.rtt()))
             .map(|(pid, _)| *pid)
             .ok_or(Error::Done)
     }
@@ -93,9 +93,9 @@ impl<'a> SAECF {
         state
             .paths
             .iter()
-            .filter(|(_, p)| p.cwnd_available > 0)
+            .filter(|(_, p)| p.cwnd_available() > 0)
             .filter(|(pid, _)| pf_pid != **pid)
-            .min_by(|a, b| a.1.rtt.cmp(&b.1.rtt))
+            .min_by(|a, b| a.1.rtt().cmp(&b.1.rtt()))
             .map(|(pid, _)| *pid)
     }
 
@@ -104,8 +104,8 @@ impl<'a> SAECF {
     ) -> BTreeMap<u64, Rc<MPStream<'a>>> {
         state.streams
             .iter()
-            .filter(|(_, s)| s.buffered.get() > 0)
-            .map(|(&k, v)| (k, v.clone())) // Destructure the references to copy the inner values
+            .filter(|(_, s)| s.buffered() > 0)
+            .map(|(&k, v)| (k, v.clone()))
             .collect()
     }
 
@@ -124,8 +124,8 @@ impl<'a> SAECF {
             None => streams.first_key_value()?.1,
         };
 
-        if pf.cwnd_available > 0 {
-            return Some((pf.id, stream.id));
+        if pf.cwnd_available() > 0 {
+            return Some((pf.id(), stream.id()));
         }
 
         if ps.is_none() {
@@ -135,18 +135,17 @@ impl<'a> SAECF {
         let ps = ps.unwrap();
 
         // Maximum of the rttvars
-        let delta = std::cmp::max(pf.rttvar, ps.rttvar).as_micros() as u64;
+        let delta = std::cmp::max(pf.rttvar(), ps.rttvar()).as_micros() as u64;
 
         for _ in 0..streams.len() {
-            stream = match streams.range((stream.id + 1)..).next() {
+            stream = match streams.range((stream.id() + 1)..).next() {
                 Some(v) => v.1,
                 None => streams.first_key_value()?.1,
             };
 
             let bytes_left = stream
-                .buffered
-                .get()
-                .saturating_sub(stream.bytes_pending.get());
+                .buffered()
+                .saturating_sub(stream.bytes_pending());
 
             // Check if we need to schedule more packets for this stream
             if bytes_left == 0 {
@@ -164,44 +163,32 @@ impl<'a> SAECF {
                 (L as f64 * (g * (left - 1) as f64 + left as f64)) as u64
             };
 
-            let n = 1 + (k / pf.cwnd as u64);
-            let beta = if self.waiting.contains(&stream.id) {
+            let n = 1 + (k / pf.cwnd() as u64);
+            let beta = if self.waiting.contains(&stream.id()) {
                 4
             } else {
                 0
             };
-            let pf_rtt = pf.rtt.as_micros() as u64;
-            let ps_rtt = ps.rtt.as_micros() as u64;
-            // trace!("ECF_fn: stream_id={} left={left} k={k} n={n} beta={beta} {} < {} -> {} >= {}",
-            //     stream.id,
-            //     n * pf_rtt < (1 + beta),
-            //     (1 + beta) * (ps_rtt + delta),
-            //     (k / ps.cwnd as u64) * ps_rtt,
-            //     2 * pf_rtt + delta
-            // );
+            let pf_rtt = pf.rtt().as_micros() as u64;
+            let ps_rtt = ps.rtt().as_micros() as u64;
             if n * pf_rtt < (1 + beta) * (ps_rtt + delta) {
-                if ((k as f64 / ps.cwnd as f64) * ps_rtt as f64) as u64
+                if ((k as f64 / ps.cwnd() as f64) * ps_rtt as f64) as u64
                     >= 2 * pf_rtt + delta
                 {
                     trace!(
                         "ECF: S{} waits for pf: {n}*pf_rtt < {}*ps_rtt",
-                        stream.id,
+                        stream.id(),
                         1 + beta
                     );
-                    self.waiting.insert(stream.id);
+                    self.waiting.insert(stream.id());
                     continue;
                 } else {
-                    trace!("ECF: S{} uses ps [A]", stream.id);
-                    return Some((ps.id, stream.id));
+                    trace!("ECF: S{} uses ps [A]", stream.id());
+                    return Some((ps.id(), stream.id()));
                 }
             } else {
-                // trace!(
-                //     "ECF: S{} uses ps [B]: {n}*pf_rtt < {} * (ps_rtt+delta)",
-                //     stream.id,
-                //     1 + beta
-                // );
-                self.waiting.remove(&stream.id);
-                return Some((ps.id, stream.id));
+                self.waiting.remove(&stream.id());
+                return Some((ps.id(), stream.id()));
             }
         }
 
@@ -350,8 +337,8 @@ mod tests {
         // The scheduling loop stops once pf can't fit another packet: the
         // remaining headroom must be below one MTU of application bytes.
         let room =
-            path.max_datagram_size as isize - path.packet_overhead as isize;
-        assert!(path.cwnd_available < room);
+            path.max_datagram_size() as isize - path.packet_overhead() as isize;
+        assert!(path.cwnd_available() < room);
     }
 
     #[test]

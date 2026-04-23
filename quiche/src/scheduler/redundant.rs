@@ -33,8 +33,8 @@ impl FrameScheduler for Redundant {
         let ordered_pids: Vec<_> = state
             .paths
             .iter()
-            .sorted_by_key(|(_, p)| p.rtt)
-            .map(|(pid, p)| (*pid, p.cwnd_available > 0))
+            .sorted_by_key(|(_, p)| p.rtt())
+            .map(|(pid, p)| (*pid, p.cwnd_available() > 0))
             .collect();
 
         if ordered_pids.is_empty() {
@@ -73,13 +73,13 @@ impl FrameScheduler for Redundant {
                 epoch += 1;
                 for stream in streams.iter() {
                     let token = DataToken::Stream {
-                        stream_id: stream.id,
+                        stream_id: stream.id(),
                         offset: Some(0),
                         length: Some(u64::MAX), // Send until the stream is finished
                     };
                     // Returns new estimated cwnd
                     state.push_back_token(*pid, epoch, token)?;
-                    self.known_streams.insert(stream.id);
+                    self.known_streams.insert(stream.id());
                 }
             }
         }

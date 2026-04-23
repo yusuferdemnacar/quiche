@@ -4996,7 +4996,7 @@ impl Connection {
             return Ok(())
         }
 
-        scheduler::process_lost_frames(self, packet::Epoch::Application);
+        self.process_lost_frames(packet::Epoch::Application);
 
         let mut state = scheduler::MPConnState::new(self);
 
@@ -5137,6 +5137,118 @@ impl Connection {
             _ => unreachable!(),
         }
     }
+
+    fn process_lost_frames(&mut self, epoch: packet::Epoch) {
+        for (_, p) in self.paths.iter_mut() {
+            for lost in p.recovery.lost[epoch].drain(..) {
+                match lost {
+                    frame::Frame::CryptoHeader { offset, length } => {
+                        self.pkt_num_spaces
+                            .crypto
+                            .get_mut(epoch)
+                            .crypto_stream
+                            .send
+                            .retransmit(offset, length);
+
+                        self.stream_retrans_bytes += length as u64;
+                        p.stream_retrans_bytes += length as u64;
+                        self.retrans_count += 1;
+                        p.retrans_count += 1;
+                    },
+
+                    frame::Frame::StreamHeader {
+                        stream_id,
+                        offset,
+                        length,
+                        fin,
+                    } => {
+                        let stream = match self.streams.get_mut(stream_id) {
+                            Some(v) => v,
+                            None => continue,
+                        };
+
+                        let was_flushable = stream.is_flushable();
+                        let empty_fin = length == 0 && fin;
+                        stream.send.retransmit(offset, length);
+
+                        if (stream.is_flushable() && empty_fin) && !was_flushable {
+                            let urgency = stream.urgency;
+                            let incremental = stream.incremental;
+                            self.streams.push_flushable(
+                                stream_id,
+                                urgency,
+                                incremental,
+                            );
+                        }
+
+                        self.stream_retrans_bytes += length as u64;
+                        p.stream_retrans_bytes += length as u64;
+
+                        self.retrans_count += 1;
+                        p.retrans_count += 1;
+                    },
+
+                    frame::Frame::ACK { .. } => {
+                        self.pkt_num_spaces
+                            .spaces
+                            .get_mut(epoch, 0)
+                            .map(|pns| {
+                                pns.ack_elicited = true;
+                            })
+                            .ok();
+                    },
+
+                    frame::Frame::ResetStream {
+                        stream_id,
+                        error_code,
+                        final_size,
+                    } => {
+                        if self.streams.get(stream_id).is_some() {
+                            self.streams
+                                .mark_reset(stream_id, true, error_code, final_size);
+                        }
+                    },
+
+                    frame::Frame::HandshakeDone if !self.handshake_done_acked => {
+                        self.handshake_done_sent = false;
+                    },
+
+                    frame::Frame::MaxStreamData { stream_id, .. } => {
+                        if self.streams.get(stream_id).is_some() {
+                            self.streams.mark_almost_full(stream_id, true);
+                        }
+                    },
+
+                    frame::Frame::MaxData { .. } => {
+                        self.almost_full = true;
+                    },
+
+                    frame::Frame::NewConnectionId { seq_num, .. } => {
+                        self.ids.mark_advertise_new_scid_seq(seq_num, true);
+                    },
+
+                    frame::Frame::RetireConnectionId { seq_num } => {
+                        self.ids.mark_retire_dcid_seq(seq_num, true);
+                    },
+
+                    frame::Frame::ACKMP {
+                        space_identifier, ..
+                    } => {
+                        self.pkt_num_spaces
+                            .spaces
+                            .get_mut(epoch, space_identifier)
+                            .map(|pns| {
+                                pns.ack_elicited = true;
+                            })
+                            .ok();
+                    },
+
+                    _ => (),
+                }
+            }
+        }
+    }
+
 
     /// Generates a packet for a given path. Needs to be called repeatedly for all paths, until
     /// Err::Done is returned
