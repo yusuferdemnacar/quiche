@@ -72,7 +72,7 @@ impl super::FrameScheduler for RedundantStream {
             .iter()
             .filter(|(_, path)| {
                 path.token_queue
-                    .iter_epoch(0)
+                    .iter_level(0)
                     .map(|mut it| {
                         it.find(|(_, t)| match t {
                             DataToken::Stream {
@@ -86,10 +86,10 @@ impl super::FrameScheduler for RedundantStream {
                             },
                             DataToken::Dgram { .. } => false,
                         })
-                        // If no such token on epoch 0 was found, it needs to be inserted
+                        // If no such token on level 0 was found, it needs to be inserted
                         .is_none()
                     })
-                    // If epoch 0 has no tokens, the token needs to be inserted
+                    // If level 0 has no tokens, the token needs to be inserted
                     .unwrap_or(true)
             })
             .map(|(pid, _)| *pid)

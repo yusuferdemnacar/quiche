@@ -5070,12 +5070,12 @@ impl Connection {
             return Ok((pid, path.local_addr(), path.peer_addr()));
         }
 
-        // Return the path that has the data token with the lowest send_epoch queued
+        // Return the path that has the data token with the lowest send_level queued
         let send_epoch_pid = self.paths
             .iter()
             .filter_map(|(pid, p)|
-                p.token_tree.smallest_available_epoch().map(|epoch| (pid, p, epoch)))
-            .sorted_by_key(|(_, _, send_epoch)| *send_epoch)
+                p.token_queue.smallest_available_level().map(|level| (pid, p, level)))
+            .sorted_by_key(|(_, _, send_level)| *send_level)
             .next();
         if let Some((pid, path, send_epoch)) = send_epoch_pid {
             trace!("send_path_id: {pid}, lowest available send_epoch={send_epoch}");
@@ -5086,7 +5086,7 @@ impl Connection {
         let control_frames = self.paths
             .iter()
             .filter(|(_, p)| {
-                let control_frames = p.frame_sched_buf.as_ref().map(|q| !q.is_empty());
+                let control_frames = p.control_frame_queue.as_ref().map(|q| !q.is_empty());
                 if let Some(control_frames) = control_frames {
                     control_frames
                 } else {
@@ -5123,8 +5123,8 @@ impl Connection {
                             // No more packets can be generated on this path. Reset buffers to
                             // make frame_scheduler_send_path_id not pick this path anymore.
                             let path = self.paths.get_mut(send_pid)?;
-                            path.token_tree.set_unavailable();
-                            path.frame_sched_buf = None;
+                            path.token_queue.set_unavailable();
+                            path.control_frame_queue = None;
                             Err(Error::Done)
                         },
                         Err(e) => Err(e),
@@ -5437,10 +5437,9 @@ impl Connection {
 
         // Write scheduled data. Only called for Short / Application packets.
         let path = self.paths.get_mut(send_pid)?;
-        let mut frame_queue = path.frame_sched_buf.take().unwrap_or_default();
-        // let mut token_tree = path.token_tree.take().unwrap_or_default();
+        let mut frame_queue = path.control_frame_queue.take().unwrap_or_default();
 
-        trace!("[pid={send_pid}] Token tree: {}", path.token_tree);
+        trace!("[pid={send_pid}] Token queue: {}", path.token_queue);
 
         // trace!("[pid={send_pid}] Frame queue: {frame_queue:?}");
 
@@ -5483,17 +5482,17 @@ impl Connection {
         // This was present: APPLICATION_CLOSE and ACK don't count as "in-flight" and therefore not against the cwnd; any problems from commenting it out?
         left = cmp::min(left, cwnd_available);
 
-        path.frame_sched_buf = Some(frame_queue);
+        path.control_frame_queue = Some(frame_queue);
 
         // let correct_packet_type = pkt_type == packet::Type::Short || pkt_type == packet::Type::ZeroRTT;
         // let send_data = correct_packet_type && !is_closing && path.active();
         let send_data = !is_closing && path.active();
 
-        while let Some((epoch, token)) = path.token_tree.pop_front() {
-            trace!("[pid={send_pid}] packet left={left}B token={token:?}, tree={}", path.token_tree);
+        while let Some((epoch, token)) = path.token_queue.pop_front() {
+            trace!("[pid={send_pid}] packet left={left}B token={token:?}, tree={}", path.token_queue);
             if left == 0 {
                 // Couldn't process this token -> push it back for the next packet.
-                path.token_tree.push_front(epoch, token);
+                path.token_queue.push_front(epoch, token);
                 break;
             }
 
@@ -5536,7 +5535,7 @@ impl Connection {
                                 } else {
                                     let token = DataToken::Dgram { id };
                                     warn!("Failed to push, pushing back {token:?}");
-                                    path.token_tree.push_front(epoch, token);
+                                    path.token_queue.push_front(epoch, token);
                                 }
                             } else if len > max_dgram_payload {
                                 // Will never fit, drop it
@@ -5545,7 +5544,7 @@ impl Connection {
                             } else {
                                 let token = DataToken::Dgram { id };
                                 trace!("Dgram does not fit, push back: {token:?}");
-                                path.token_tree.push_front(epoch, token);
+                                path.token_queue.push_front(epoch, token);
                                 break;
                             }
                         } else {
@@ -5644,7 +5643,7 @@ impl Connection {
                             if len == 0 {
                                 // if len == 0, we have probably hit a flow control limit..
                                 trace!("[pid={send_pid}] Consumed {len}B, requeue on E{epoch} as non-available {token:?}, max_len={max_len}");
-                                path.token_tree.push_unavailable(epoch, token);
+                                path.token_queue.push_unavailable(epoch, token);
                             } else {
                                 let token = DataToken::Stream {
                                     stream_id,
@@ -5653,7 +5652,7 @@ impl Connection {
                                     offset: offset.map(|_| stream_off + len as u64),
                                 };
                                 trace!("[pid={send_pid}] Consumed {len}B from actual_off={actual_off}B, requeue on E{epoch} {token:?}");
-                                path.token_tree.push_back(epoch, token);
+                                path.token_queue.push_back(epoch, token);
                             }
                         }
                     }
@@ -5702,12 +5701,12 @@ impl Connection {
                     trace!("wildcard matched {token:?}: break pushing StreamData, send_data={send_data}, is_closing={}, active={}, state={:?}, path_status={:?}",
                         is_closing, path.active(), path.state(), path.status());
                     // trace!("Don't push back (wildcard): {data:?}");
-                    path.token_tree.push_unavailable(epoch, token);
+                    path.token_queue.push_unavailable(epoch, token);
                 },
             }
         }
 
-        trace!("[pid={send_pid}] final token_tree: {}", path.token_tree);
+        trace!("[pid={send_pid}] final token_tree: {}", path.token_queue);
         // path.token_tree = Some(token_tree);
         //Apply state updates before giving away frames Vector
         //let update = generate_state_update(&frames, self, now, send_pid);

@@ -38,9 +38,9 @@ impl super::FrameScheduler for SAECF {
         // All streams with data to send
         // let mut streams = self.streams(state);
 
-        let mut epoch = 0;
+        let mut level = 0;
         loop {
-            epoch += 1;
+            level += 1;
             let pf = state.paths.get(&pf_pid).unwrap();
             let ps = ps_pid.map(|pid| state.paths.get(&pid).unwrap());
             let result = self.ecf(&state.streams, self.prev_stream_id, &pf, &ps);
@@ -49,7 +49,7 @@ impl super::FrameScheduler for SAECF {
                     Some(ref v) => format!("Some({v})"),
                     None => "None".to_string(),
                 };
-                trace!("SAECF {epoch}: prev_id={}, pf={pf}, ps={ps_str} -> {result:?}", self.prev_stream_id);
+                trace!("SAECF {level}: prev_id={}, pf={pf}, ps={ps_str} -> {result:?}", self.prev_stream_id);
             }
             if let Some((pid, stream_id)) = result {
                 self.prev_stream_id = stream_id;
@@ -60,7 +60,7 @@ impl super::FrameScheduler for SAECF {
                     offset: None,
                 };
 
-                state.push_back_token(pid, epoch, token)?;
+                state.push_back_token(pid, level, token)?;
 
                 // Slow path can't send additional packets -> recompute it
                 let path = state.paths.get(&pid).unwrap();
@@ -248,7 +248,7 @@ impl SimulatedPacketScheduler for SAECF {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scheduler::{DataTokenTree, FrameScheduler};
+    use crate::scheduler::{TokenQueue, FrameScheduler};
 
     fn make_test_config() -> crate::Config {
         let mut config = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
@@ -270,7 +270,7 @@ mod tests {
         config
     }
 
-    fn collect_stream_ids(tree: &DataTokenTree) -> Vec<u64> {
+    fn collect_stream_ids(tree: &TokenQueue) -> Vec<u64> {
         let mut tree = tree.clone();
         let mut ids = Vec::new();
         while let Some((_, tok)) = tree.pop_front() {
@@ -297,7 +297,7 @@ mod tests {
         // and the main scheduling loop exits without pushing any token.
         for (_, path) in state.paths.iter() {
             assert!(
-                path.token_queue.epochs().is_empty(),
+                path.token_queue.levels().is_empty(),
                 "expected empty token queue, got {}",
                 path.token_queue
             );

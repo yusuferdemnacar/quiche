@@ -351,7 +351,7 @@ mod tests {
         assert_eq!(scheduler.inflight.len(), 0);
         for (pid, p) in state.paths.iter_mut() {
             assert!(
-                p.token_queue.smallest_available_epoch().is_none(),
+                p.token_queue.smallest_available_level().is_none(),
                 "Path {pid} data_queue should be empty after ACK"
             );
         }

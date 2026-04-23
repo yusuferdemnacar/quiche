@@ -9,7 +9,7 @@ use crate::packet::Epoch;
 use crate::path::Path;
 use crate::rand;
 pub use connstate::{
-    DataToken, DataTokenTree, MPConnState, MPInflightFrame,
+    DataToken, TokenQueue, MPConnState, MPInflightFrame,
     MPPath, MPStream, MPStreamRange, RangeSet,
 };
 use crate::stream::Stream;

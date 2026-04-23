@@ -308,9 +308,9 @@ pub struct Path {
 
     owd_phase_shift: Option<time::Duration>,
 
-    pub token_tree: scheduler::DataTokenTree,
+    pub token_queue: scheduler::TokenQueue,
 
-    pub frame_sched_buf: Option<VecDeque<Frame>>,
+    pub control_frame_queue: Option<VecDeque<Frame>>,
 }
 
 impl Path {
@@ -360,8 +360,8 @@ impl Path {
             expected_path_status_seq_num: 0,
             owd_peer_reports: None,
             owd_phase_shift: None,
-            token_tree: scheduler::DataTokenTree::new(),
-            frame_sched_buf: Some(VecDeque::new()),
+            token_queue: scheduler::TokenQueue::new(),
+            control_frame_queue: Some(VecDeque::new()),
         }
     }
 

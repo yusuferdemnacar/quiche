@@ -46,11 +46,11 @@ pub enum DataToken {
         /// this means that one can not accurately predict how many bytes from the stream will be sent
         /// (due to MTU differences across paths, additional control frames in the packet, flow control limits).
         /// If `Some(len)`, `len` bytes are sent at most, potentially split over multiple consecutive packets.
-        /// The token is requeued at the end of the epoch group if less than `length` bytes were emitted.
+        /// The token is requeued at the end of the level group if less than `length` bytes were emitted.
         length: Option<u64>,
-        // /// Determines send order across paths. The path that has the token with the lowest send_epoch
-        // /// queued next are processed first. The order among paths with the same next send_epoch is undefined.
-        // epoch: usize,
+        // /// Determines send order across paths. The path that has the token with the lowest send_level
+        // /// queued next are processed first. The order among paths with the same next send_level is undefined.
+        // level: usize,
     },
 
     /// Generates QUIC DATAGRAM frames.
@@ -133,7 +133,7 @@ impl std::fmt::Display for MPConnState<'_> {
 impl<'a> MPConnState<'a> {
     /// Assemble the current state object. &mut conn needed for control frame construction
     pub fn new(conn: &'a mut super::Connection) -> MPConnState<'a> {
-        let mut pid_queues: HashMap<usize, (DataTokenTree, VecDeque<Frame>)> =
+        let mut pid_queues: HashMap<usize, (TokenQueue, VecDeque<Frame>)> =
             conn
             .paths
             .iter()
@@ -142,12 +142,12 @@ impl<'a> MPConnState<'a> {
                 matches!(ty, Ok(Type::Short)) || matches!(ty, Err(Error::Done))
             })
             // .filter(|(_, p)| p.active())
-            .map(|(pid, _)| (pid, (DataTokenTree::new(), VecDeque::new())) )
+            .map(|(pid, _)| (pid, (TokenQueue::new(), VecDeque::new())) )
             .collect();
 
         let mut unassigned_control_frames = VecDeque::new();
         for (pid, (token_queue, control_queue)) in pid_queues.iter_mut() {
-            *token_queue = conn.paths.get_mut(*pid).unwrap().token_tree.clone(); // TODO: revert to putting the token tree into an option?
+            *token_queue = conn.paths.get_mut(*pid).unwrap().token_queue.clone(); // TODO: revert to putting the token tree into an option?
             token_queue.reset_availability();
             get_common_control_frames(
                 conn,
@@ -223,24 +223,24 @@ impl<'a> MPConnState<'a> {
     /// Push a data token to the back of the queue and simulate the cwnd, flow control, and stream size changes.
     /// Returns the estimated cwnd available after this token has been processed.
     pub fn push_back_token(
-        &mut self, pid: usize, epoch: usize, token: DataToken,
+        &mut self, pid: usize, level: usize, token: DataToken,
     ) -> Result<isize> {
         let result = self.update_state_with_token(pid, &token);
         if result.is_ok() {
             let path = self.paths.get_mut(&pid).ok_or(Error::InvalidState)?;
-            path.token_queue.push_back(epoch, token);
+            path.token_queue.push_back(level, token);
         }
         result
     }
 
     /// Push a data token to the front of the queue and simulate the cwnd, flow control, and stream size changes.
     pub fn push_front_token(
-        &mut self, pid: usize, epoch: usize, token: DataToken,
+        &mut self, pid: usize, level: usize, token: DataToken,
     ) -> Result<isize> {
         let result = self.update_state_with_token(pid, &token);
         if result.is_ok() {
             let path = self.paths.get_mut(&pid).ok_or(Error::InvalidState)?;
-            path.token_queue.push_front(epoch, token);
+            path.token_queue.push_front(level, token);
         }
         result
     }
@@ -421,7 +421,7 @@ pub struct MPPath<'a> {
 
     /// The queue for data tokens. Don't push to this queue directly but use MPConnState
     /// push_front_token/push_back_token or clear_queue.
-    pub token_queue: DataTokenTree,
+    pub token_queue: TokenQueue,
 
     /// The queue for token data. Use MPConnState push_control_frame or clear_control_queue.
     pub control_queue: VecDeque<Frame>,
@@ -464,7 +464,7 @@ impl std::fmt::Display for MPPath<'_> {
 
 impl<'a> MPPath<'a> {
     fn new(
-        id: usize, conn: Rc<&'a mut Connection>, token_queue: DataTokenTree,
+        id: usize, conn: Rc<&'a mut Connection>, token_queue: TokenQueue,
         control_queue: VecDeque<Frame>,
     ) -> Self {
         let path = conn.paths.get(id).unwrap();
@@ -588,8 +588,8 @@ impl<'a> MPPath<'a> {
 
     fn finalize(self, conn: &mut Connection) {
         let p = conn.paths.get_mut(self.id).unwrap();
-        p.token_tree = self.token_queue;
-        p.frame_sched_buf = Some(self.control_queue);
+        p.token_queue = self.token_queue;
+        p.control_frame_queue = Some(self.control_queue);
     }
 }
 
@@ -774,38 +774,38 @@ impl PartialEq for MPStream<'_> {
 
 impl Eq for MPStream<'_> {}
 
-/// Maps from send epoch to an ordered list of [`DataToken`]s, forming a priority queue
+/// Maps from priority level to an ordered list of [`DataToken`]s, forming a priority queue
 /// for multipath scheduling decisions.
 ///
-/// Each entry in the map corresponds to one *epoch* — an abstract scheduling round.
-/// Epochs are processed in ascending key order: the smallest epoch number is always
-/// considered first. Within an epoch, tokens are processed in FIFO insertion order.
+/// Each entry in the map corresponds to one *level* — an abstract scheduling round.
+/// Levels are processed in ascending key order: the lowest level is always
+/// considered first. Within an level, tokens are processed in FIFO insertion order.
 ///
 /// Each token carries an *availability* flag. A token with `available = false` is
-/// skipped by [`DataTokenTree::pop_front`] but remains in the queue. The tree also
-/// has a global availability switch ([`DataTokenTree::set_unavailable`]) that suppresses
+/// skipped by [`TokenQueue::pop_front`] but remains in the queue. The tree also
+/// has a global availability switch ([`TokenQueue::set_unavailable`]) that suppresses
 /// all token delivery regardless of individual flags; call
-/// [`DataTokenTree::reset_availability`] to restore normal operation.
+/// [`TokenQueue::reset_availability`] to restore normal operation.
 ///
 /// # Invariant
-/// Within each epoch, either every token is unavailable or the tokens are arranged so
+/// Within each level, either every token is unavailable or the tokens are arranged so
 /// that available tokens appear before unavailable ones (i.e. available tokens are
 /// pushed via [`push_back`]/[`push_front`] and unavailable ones via
-/// [`push_unavailable`]). This keeps [`smallest_available_epoch`] and [`pop_front`]
+/// [`push_unavailable`]). This keeps [`smallest_available_level`] and [`pop_front`]
 /// consistent.
 #[derive(Debug, Clone)]
-pub struct DataTokenTree {
+pub struct TokenQueue {
     tree: BTreeMap<usize, VecDeque<(bool, DataToken)>>,
     available: bool,
 }
 
-impl std::fmt::Display for DataTokenTree {
+impl std::fmt::Display for TokenQueue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (i, (epoch, tokens)) in self.tree.iter().enumerate() {
+        for (i, (level, tokens)) in self.tree.iter().enumerate() {
             if i > 0 {
                 write!(f, " ")?;
             }
-            write!(f, "{epoch}:[")?;
+            write!(f, "{level}:[")?;
             for (j, (_, token)) in tokens.iter().enumerate() {
                 if j > 0 {
                     write!(f, " ")?;
@@ -818,8 +818,8 @@ impl std::fmt::Display for DataTokenTree {
     }
 }
 
-impl DataTokenTree {
-    /// Creates a new, empty `DataTokenTree` with the global availability flag set to `true`.
+impl TokenQueue {
+    /// Creates a new, empty [`TokenQueue`] with the global availability flag set to `true`.
     pub fn new() -> Self {
         Self {
             tree: Default::default(),
@@ -827,36 +827,36 @@ impl DataTokenTree {
         }
     }
 
-    /// Appends `token` to the back of `epoch`'s queue, marked as available.
+    /// Appends `token` to the back of `level`'s queue, marked as available.
     ///
-    /// Creates the epoch entry if it does not yet exist. The token will be popped
-    /// after any tokens already present in `epoch`.
-    pub fn push_back(&mut self, epoch: usize, token: DataToken) {
-        let tokens = self.tree.entry(epoch).or_default();
+    /// Creates the level entry if it does not yet exist. The token will be popped
+    /// after any tokens already present in `level`.
+    pub fn push_back(&mut self, level: usize, token: DataToken) {
+        let tokens = self.tree.entry(level).or_default();
         tokens.push_back((true, token));
     }
 
-    /// Prepends `token` to the front of `epoch`'s queue, marked as available.
+    /// Prepends `token` to the front of `level`'s queue, marked as available.
     ///
-    /// Creates the epoch entry if it does not yet exist. The token will be the
-    /// next one popped from this epoch.
-    pub fn push_front(&mut self, epoch: usize, token: DataToken) {
-        let tokens = self.tree.entry(epoch).or_default();
+    /// Creates the level entry if it does not yet exist. The token will be the
+    /// next one popped from this level.
+    pub fn push_front(&mut self, level: usize, token: DataToken) {
+        let tokens = self.tree.entry(level).or_default();
         tokens.push_front((true, token));
     }
 
-    /// Appends `token` to the back of `epoch`'s queue, marked as **unavailable**.
+    /// Appends `token` to the back of `level`'s queue, marked as **unavailable**.
     ///
     /// Unavailable tokens are visible in the queue but skipped by [`pop_front`].
     /// They become eligible after [`reset_availability`] is called.
-    pub fn push_unavailable(&mut self, epoch: usize, token: DataToken) {
-        let tokens = self.tree.entry(epoch).or_default();
+    pub fn push_unavailable(&mut self, level: usize, token: DataToken) {
+        let tokens = self.tree.entry(level).or_default();
         tokens.push_back((false, token));
     }
 
     /// Marks the entire tree as globally unavailable.
     ///
-    /// After calling this, [`smallest_available_epoch`] returns `None`
+    /// After calling this, [`smallest_available_level`] returns `None`
     /// regardless of individual token flags, signalling to the scheduler that
     /// this path should not be selected next.
     /// Call [`reset_availability`] to restore normal operation.
@@ -882,11 +882,11 @@ impl DataTokenTree {
         self.tree.clear();
     }
 
-    /// Returns the smallest epoch key that contains at least one available token.
+    /// Returns the smallest level key that contains at least one available token.
     ///
     /// Returns `None` when the tree is globally unavailable (see [`set_unavailable`])
-    /// or when every epoch contains only unavailable tokens.
-    pub fn smallest_available_epoch(&self) -> Option<usize> {
+    /// or when every level contains only unavailable tokens.
+    pub fn smallest_available_level(&self) -> Option<usize> {
         if !self.available {
             return None;
         }
@@ -896,16 +896,16 @@ impl DataTokenTree {
             .find(|(_, tokens)| {
                 tokens.iter().find(|(available, _)| *available).is_some()
             })
-            .map(|(epoch, _)| *epoch)
+            .map(|(level, _)| *level)
     }
 
-    /// Removes and returns the first available token from the lowest-numbered epoch
+    /// Removes and returns the first available token from the lowest-numbered level
     /// that contains at least one available token.
     ///
-    /// Epochs whose tokens are all marked unavailable are skipped. When the last
-    /// token is removed from an epoch, the epoch entry is dropped from the map.
+    /// Levels whose tokens are all marked unavailable are skipped. When the last
+    /// token is removed from a level, the level entry is dropped from the map.
     ///
-    /// Returns `None` when the tree is empty, globally unavailable, or every epoch
+    /// Returns `None` when the tree is empty, globally unavailable, or every level
     /// contains only unavailable tokens.
     pub fn pop_front(&mut self) -> Option<(usize, DataToken)> {
         if !self.available {
@@ -913,26 +913,26 @@ impl DataTokenTree {
         }
 
         let mut result = None;
-        let mut remove_epoch = false;
-        for (epoch, tokens) in self.tree.iter_mut() {
+        let mut remove_level = false;
+        for (level, tokens) in self.tree.iter_mut() {
             if let Some(pos) = tokens.iter().position(|(available, _)| *available)
             {
                 let (available, token) = tokens.remove(pos).unwrap();
                 assert!(available);
-                // If this was the last token from that epoch, remove the epoch
-                remove_epoch = tokens.is_empty();
-                result = Some((*epoch, token));
+                // If this was the last token from that level, remove the level
+                remove_level = tokens.is_empty();
+                result = Some((*level, token));
                 break;
             }
         }
-        if remove_epoch {
+        if remove_level {
             self.tree.remove(&result.as_ref().unwrap().0);
         }
         result
     }
 
-    /// Returns the epoch keys present in the tree, in ascending order.
-    pub fn epochs(&self) -> Vec<usize> {
+    /// Returns the level keys present in the tree, in ascending order.
+    pub fn levels(&self) -> Vec<usize> {
         self.tree.keys().cloned().collect()
     }
 
@@ -942,20 +942,20 @@ impl DataTokenTree {
     /// already present in `new_epoch`. The `old_epoch` entry is removed.
     ///
     /// Returns [`Error::InvalidState`] if `old_epoch` does not exist.
-    pub fn move_epoch(
-        &mut self, old_epoch: usize, new_epoch: usize,
+    pub fn move_level(
+        &mut self, old_level: usize, new_level: usize,
     ) -> Result<()> {
         let mut value =
-            self.tree.remove(&old_epoch).ok_or(Error::InvalidState)?;
-        let new = self.tree.entry(new_epoch).or_default();
+            self.tree.remove(&old_level).ok_or(Error::InvalidState)?;
+        let new = self.tree.entry(new_level).or_default();
         new.append(&mut value);
         Ok(())
     }
 
-    pub fn iter_epoch(
-        &self, epoch: usize,
+    pub fn iter_level(
+        &self, level: usize,
     ) -> Option<impl Iterator<Item = &(bool, DataToken)>> {
-        self.tree.get(&epoch).map(|t| t.iter())
+        self.tree.get(&level).map(|t| t.iter())
     }
 }
 
@@ -1678,7 +1678,7 @@ mod tests {
         assert_eq!(a.subtract(&b).ranges(), &vec![(10, 15), (35, 40), (50, 60)]);
     }
 
-    // --- DataTokenTree tests ---
+    // --- TokenQueue tests ---
 
     fn stream_token(id: u64) -> DataToken {
         DataToken::Stream {
@@ -1690,15 +1690,15 @@ mod tests {
 
     #[test]
     fn test_dtt_new_is_empty() {
-        let tree = DataTokenTree::new();
-        assert!(tree.epochs().is_empty());
+        let tree = TokenQueue::new();
+        assert!(tree.levels().is_empty());
         // A fresh tree is available globally but has no epochs, so nothing to pop.
-        assert_eq!(tree.smallest_available_epoch(), None);
+        assert_eq!(tree.smallest_available_level(), None);
     }
 
     #[test]
     fn test_dtt_push_back_fifo_order() {
-        let mut tree = DataTokenTree::new();
+        let mut tree = TokenQueue::new();
         tree.push_back(0, stream_token(1));
         tree.push_back(0, stream_token(2));
         tree.push_back(0, stream_token(3));
@@ -1714,7 +1714,7 @@ mod tests {
 
     #[test]
     fn test_dtt_push_front_jumps_to_head() {
-        let mut tree = DataTokenTree::new();
+        let mut tree = TokenQueue::new();
         tree.push_back(0, stream_token(1));
         tree.push_back(0, stream_token(2));
         tree.push_front(0, stream_token(99)); // goes to front
@@ -1726,14 +1726,14 @@ mod tests {
     }
 
     #[test]
-    fn test_dtt_epoch_ordering_smallest_first() {
-        let mut tree = DataTokenTree::new();
+    fn test_dtt_level_ordering_smallest_first() {
+        let mut tree = TokenQueue::new();
         // Insert in non-sequential order.
         tree.push_back(5, stream_token(5));
         tree.push_back(1, stream_token(1));
         tree.push_back(3, stream_token(3));
 
-        assert_eq!(tree.smallest_available_epoch(), Some(1));
+        assert_eq!(tree.smallest_available_level(), Some(1));
 
         let (e, t) = tree.pop_front().unwrap();
         assert_eq!((e, t), (1, stream_token(1)));
@@ -1744,38 +1744,38 @@ mod tests {
     }
 
     #[test]
-    fn test_dtt_epoch_removed_after_last_pop() {
-        let mut tree = DataTokenTree::new();
+    fn test_dtt_level_removed_after_last_pop() {
+        let mut tree = TokenQueue::new();
         tree.push_back(7, stream_token(1));
 
         tree.pop_front();
 
         assert!(
-            tree.epochs().is_empty(),
-            "epoch entry must be removed once empty"
+            tree.levels().is_empty(),
+            "level entry must be removed once empty"
         );
     }
 
     #[test]
     fn test_dtt_push_unavailable_skipped_by_pop_front() {
-        let mut tree = DataTokenTree::new();
-        tree.push_unavailable(0, stream_token(1)); // epoch 0: unavailable only
-        tree.push_back(1, stream_token(2)); // epoch 1: available
+        let mut tree = TokenQueue::new();
+        tree.push_unavailable(0, stream_token(1)); // level 0: unavailable only
+        tree.push_back(1, stream_token(2)); // level 1: available
 
         // Epoch 0 is skipped; the smallest *available* epoch is 1.
-        assert_eq!(tree.smallest_available_epoch(), Some(1));
+        assert_eq!(tree.smallest_available_level(), Some(1));
 
         let (e, t) = tree.pop_front().unwrap();
         assert_eq!((e, t), (1, stream_token(2)));
 
         // Epoch 0's unavailable token still occupies the tree.
-        assert_eq!(tree.epochs(), vec![0]);
+        assert_eq!(tree.levels(), vec![0]);
         assert_eq!(tree.pop_front(), None);
     }
 
     #[test]
-    fn test_dtt_mixed_availability_within_epoch() {
-        let mut tree = DataTokenTree::new();
+    fn test_dtt_mixed_availability_within_level() {
+        let mut tree = TokenQueue::new();
         tree.push_back(0, stream_token(1)); // available
         tree.push_unavailable(0, stream_token(2)); // unavailable
 
@@ -1783,76 +1783,76 @@ mod tests {
         assert_eq!(t, stream_token(1));
 
         // Token 2 is still present but unavailable.
-        assert_eq!(tree.smallest_available_epoch(), None);
+        assert_eq!(tree.smallest_available_level(), None);
         assert_eq!(tree.pop_front(), None);
-        assert_eq!(tree.epochs(), vec![0]);
+        assert_eq!(tree.levels(), vec![0]);
     }
 
     #[test]
-    fn test_dtt_set_unavailable_hides_from_smallest_epoch() {
-        let mut tree = DataTokenTree::new();
+    fn test_dtt_set_unavailable_hides_from_smallest_level() {
+        let mut tree = TokenQueue::new();
         tree.push_back(0, stream_token(1));
         tree.push_back(1, stream_token(2));
 
         tree.set_unavailable();
 
-        // The global flag suppresses smallest_available_epoch …
-        assert_eq!(tree.smallest_available_epoch(), None);
+        // The global flag suppresses smallest_available_level() …
+        assert_eq!(tree.smallest_available_level(), None);
         assert_eq!(tree.pop_front(), None);
-        assert_eq!(tree.epochs(), vec![0, 1]);
+        assert_eq!(tree.levels(), vec![0, 1]);
     }
 
     #[test]
     fn test_dtt_reset_availability_restores_global_and_individual_flags() {
-        let mut tree = DataTokenTree::new();
+        let mut tree = TokenQueue::new();
         tree.push_unavailable(0, stream_token(1)); // per-token: unavailable
         tree.set_unavailable(); // global: unavailable
 
         // Global flag hides all epochs from scheduling queries.
-        assert_eq!(tree.smallest_available_epoch(), None);
+        assert_eq!(tree.smallest_available_level(), None);
         assert_eq!(tree.pop_front(), None);
 
         tree.reset_availability();
 
-        // After reset, both flags are cleared: the epoch is visible again …
-        assert_eq!(tree.smallest_available_epoch(), Some(0));
+        // After reset, both flags are cleared: the level is visible again …
+        assert_eq!(tree.smallest_available_level(), Some(0));
         // … and the previously unavailable token can now be popped.
         let (_, t) = tree.pop_front().unwrap();
         assert_eq!(t, stream_token(1));
     }
 
     #[test]
-    fn test_dtt_clear_empties_all_epochs() {
-        let mut tree = DataTokenTree::new();
+    fn test_dtt_clear_empties_all_levels() {
+        let mut tree = TokenQueue::new();
         tree.push_back(0, stream_token(1));
         tree.push_back(1, stream_token(2));
 
         tree.clear();
 
-        assert!(tree.epochs().is_empty());
+        assert!(tree.levels().is_empty());
         assert_eq!(tree.pop_front(), None);
     }
 
     #[test]
-    fn test_dtt_epochs_sorted_ascending() {
-        let mut tree = DataTokenTree::new();
+    fn test_dtt_levels_sorted_ascending() {
+        let mut tree = TokenQueue::new();
         tree.push_back(10, stream_token(1));
         tree.push_back(2, stream_token(2));
         tree.push_back(7, stream_token(3));
 
-        assert_eq!(tree.epochs(), vec![2, 7, 10]);
+        assert_eq!(tree.levels(), vec![2, 7, 10]);
     }
 
     #[test]
-    fn test_dtt_move_epoch_appends_to_destination() {
-        let mut tree = DataTokenTree::new();
+    fn test_dtt_move_level_appends_to_destination() {
+        let mut tree = TokenQueue::new();
         tree.push_back(0, stream_token(1));
         tree.push_back(0, stream_token(2));
         tree.push_back(1, stream_token(3)); // already in destination
 
-        tree.move_epoch(0, 1).unwrap();
+        tree.move_level(0, 1).unwrap();
 
-        assert_eq!(tree.epochs(), vec![1]);
+        assert_eq!(tree.levels(), vec![1]);
         // Epoch 1 now contains [3, 1, 2]: original destination tokens first.
         let (_, t) = tree.pop_front().unwrap();
         assert_eq!(t, stream_token(3));
@@ -1863,18 +1863,18 @@ mod tests {
     }
 
     #[test]
-    fn test_dtt_move_epoch_nonexistent_returns_error() {
-        let mut tree = DataTokenTree::new();
-        assert!(tree.move_epoch(99, 0).is_err());
+    fn test_dtt_move_level_nonexistent_returns_error() {
+        let mut tree = TokenQueue::new();
+        assert!(tree.move_level(99, 0).is_err());
     }
 
     #[test]
-    fn test_dtt_move_epoch_preserves_availability_flags() {
-        let mut tree = DataTokenTree::new();
+    fn test_dtt_move_level_preserves_availability_flags() {
+        let mut tree = TokenQueue::new();
         tree.push_back(0, stream_token(1)); // available
         tree.push_unavailable(0, stream_token(2)); // unavailable
 
-        tree.move_epoch(0, 1).unwrap();
+        tree.move_level(0, 1).unwrap();
 
         // The available token should be popped, the unavailable one skipped.
         let (_, t) = tree.pop_front().unwrap();

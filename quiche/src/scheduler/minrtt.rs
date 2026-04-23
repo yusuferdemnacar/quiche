@@ -141,12 +141,12 @@ fn packet_get_best_path(conn: &Connection) -> Option<(usize, &Path)> {
 ///
 /// For each path in that order, it iterates through all stream priority groups
 /// (from high priority to low) and assigns data tokens for all streams to the
-/// path's queue. The epoch for these tokens is incremented for each priority
+/// path's queue. The level for these tokens is incremented for each priority
 /// group and for each path.
 ///
 /// The result is that for any given stream, the data token on the fastest path
-/// will have the lowest (earliest) epoch. For a given path, streams with higher
-/// priority (a lower priority value) will have lower epochs than streams with
+/// will have the lowest (earliest) level. For a given path, streams with higher
+/// priority (a lower priority value) will have lower levels than streams with
 /// lower priority.
 impl super::FrameScheduler for MinRTT {
     fn schedule(&mut self, state: &mut super::MPConnState) -> crate::Result<()> {
@@ -196,7 +196,7 @@ impl super::FrameScheduler for MinRTT {
 
         // TODO: check how much work it is to inject the new stream
         // (closed streams are automatically garbage-collected)
-        // Also, use data_tree.move_epoch
+        // Also, use data_tree.move_level
 
         // let new_stream = stream_ids
         trace!("MinRTT: recalculate schedule streams_unchanged={streams_unchanged} new_path={new_path} rtt_order_changed={rtt_order_changed}");
@@ -206,14 +206,14 @@ impl super::FrameScheduler for MinRTT {
 
         state.clear_token_queue();
 
-        let mut epoch = 0;
+        let mut level = 0;
         for (pid, _) in ordered_pids.iter() {
             for (_, streams) in state
                 .stream_priority_groups()
                 .into_iter()
                 .sorted_by_key(|(prio, _)| *prio)
             {
-                epoch += 1;
+                level += 1;
                 for stream in streams.iter() {
                     let token = DataToken::Stream {
                         stream_id: stream.id(),
@@ -221,7 +221,7 @@ impl super::FrameScheduler for MinRTT {
                         length: Some(u64::MAX), // Send until the stream is finished
                     };
                     // Returns new estimated cwnd
-                    state.push_back_token(*pid, epoch, token)?;
+                    state.push_back_token(*pid, level, token)?;
                     self.known_streams.insert(stream.id());
                 }
             }
@@ -243,7 +243,7 @@ impl super::SimulatedPacketScheduler for MinRTT {
 mod tests {
     use super::*;
     use crate::scheduler::FrameScheduler;
-    use crate::scheduler::connstate::DataTokenTree;
+    use crate::scheduler::connstate::TokenQueue;
     use crate::testing::Pipe;
     use std::time::Duration;
 
@@ -267,7 +267,7 @@ mod tests {
         config
     }
 
-    fn collect_stream_ids(tree: &DataTokenTree) -> Vec<u64> {
+    fn collect_stream_ids(tree: &TokenQueue) -> Vec<u64> {
         let mut tree = tree.clone();
         let mut ids = Vec::new();
         while let Some((_, tok)) = tree.pop_front() {
@@ -278,11 +278,11 @@ mod tests {
         ids
     }
 
-    fn collect_tokens(tree: &DataTokenTree) -> Vec<(usize, DataToken)> {
+    fn collect_tokens(tree: &TokenQueue) -> Vec<(usize, DataToken)> {
         let mut tree = tree.clone();
         let mut tokens = Vec::new();
-        while let Some((epoch, tok)) = tree.pop_front() {
-            tokens.push((epoch, tok));
+        while let Some((level, tok)) = tree.pop_front() {
+            tokens.push((level, tok));
         }
         tokens
     }
@@ -300,7 +300,7 @@ mod tests {
         assert_eq!(scheduler.schedule(&mut state), Ok(()));
 
         let path = state.paths.values().next().unwrap();
-        assert!(!path.token_queue.epochs().is_empty());
+        assert!(!path.token_queue.levels().is_empty());
         assert!(scheduler.known_streams.contains(&0));
         assert_eq!(scheduler.pid_order.len(), 1);
     }
@@ -324,8 +324,8 @@ mod tests {
         let path = state.paths.values().next().unwrap();
         let tokens = collect_tokens(&path.token_queue);
 
-        // MinRTT assigns epochs based on priority groups. Lower priority value = higher prio.
-        // So stream 4 (prio 100) should be in an earlier epoch than stream 0 (prio 127).
+        // MinRTT assigns levels based on priority groups. Lower priority value = higher prio.
+        // So stream 4 (prio 100) should be in an earlier level than stream 0 (prio 127).
         let stream4_token = tokens
             .iter()
             .find(|(_, t)| matches!(t, DataToken::Stream { stream_id: 4, .. }))
@@ -337,7 +337,7 @@ mod tests {
 
         assert!(
             stream4_token.0 < stream0_token.0,
-            "Higher priority stream should have smaller epoch",
+            "Higher priority stream should have smaller level",
         );
 
         assert!(scheduler.known_streams.contains(&0));
@@ -371,7 +371,7 @@ mod tests {
                 .next()
                 .unwrap()
                 .token_queue
-                .epochs()
+                .levels()
                 .is_empty(),
             "Schedule should not be recalculated"
         );
@@ -450,7 +450,7 @@ mod tests {
         assert!(!path0_tokens1.is_empty());
         assert!(!path1_tokens1.is_empty());
 
-        // Epochs on the faster path (path1) should be smaller.
+        // Levels on the faster path (path1) should be smaller.
         let stream0_tok_path0 = path0_tokens1
             .iter()
             .find(|(_, t)| matches!(t, DataToken::Stream { stream_id: 0, .. }))
@@ -461,7 +461,7 @@ mod tests {
             .unwrap();
         assert!(
             stream0_tok_path1.0 < stream0_tok_path0.0,
-            "Faster path should have smaller epoch"
+            "Faster path should have smaller level"
         );
 
         // Second run: nothing changed, so scheduler should do nothing.
@@ -475,14 +475,14 @@ mod tests {
             .get(&path0_pid)
             .unwrap()
             .token_queue
-            .epochs()
+            .levels()
             .is_empty());
         assert!(state2
             .paths
             .get(&path1_pid)
             .unwrap()
             .token_queue
-            .epochs()
+            .levels()
             .is_empty());
 
         // Third run: make path 0 faster and see if schedule is invalidated.
@@ -508,7 +508,7 @@ mod tests {
         assert!(!path0_tokens3.is_empty());
         assert!(!path1_tokens3.is_empty());
 
-        // Epochs on the now-faster path (path0) should be smaller.
+        // Levels on the now-faster path (path0) should be smaller.
         let stream0_tok_path0_3 = path0_tokens3
             .iter()
             .find(|(_, t)| matches!(t, DataToken::Stream { stream_id: 0, .. }))
@@ -519,7 +519,7 @@ mod tests {
             .unwrap();
         assert!(
             stream0_tok_path0_3.0 < stream0_tok_path1_3.0,
-            "Faster path should now have smaller epoch"
+            "Faster path should now have smaller level"
         );
     }
 }
