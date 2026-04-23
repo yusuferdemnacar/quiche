@@ -84,14 +84,6 @@ pub trait FrameScheduler: Debug {
     fn schedule(&mut self, state: &mut MPConnState) -> Result<()>;
 }
 
-/// A scheduler called once per-packet but up-front within the frame scheduling approach.
-pub trait SimulatedPacketScheduler: Debug {
-    /// Derive the scheduling decision.
-    fn next_path(
-        &mut self, state: &mut MPConnState, epoch: usize,
-    ) -> Result<(usize, DataToken)>;
-}
-
 /// Available multipath packet schedulers.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum PacketSchedulerAlgo {
@@ -206,43 +198,6 @@ impl std::fmt::Display for FrameSchedulerAlgo {
     }
 }
 
-/// Available multipath frame schedulers.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum SimulatedPacketSchedulerAlgo {
-    /// MinRTT frame scheduler
-    MinRTT,
-    /// RoundRobin frame scheduler
-    RoundRobin,
-    /// SA-ECF
-    SAECF,
-}
-
-impl std::str::FromStr for SimulatedPacketSchedulerAlgo {
-    type Err = crate::Error;
-    fn from_str(name: &str) -> std::result::Result<Self, Self::Err> {
-        use SimulatedPacketSchedulerAlgo::*;
-        match name.to_lowercase().as_str() {
-            "minrtt" => Ok(MinRTT),
-            "min-rtt" => Ok(MinRTT),
-            "roundrobin" => Ok(RoundRobin),
-            "round-robin" => Ok(RoundRobin),
-            "saecf" => Ok(SAECF),
-            "sa-ecf" => Ok(SAECF),
-            _ => Err(crate::Error::MultipathScheduler),
-        }
-    }
-}
-
-impl std::fmt::Display for SimulatedPacketSchedulerAlgo {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        use SimulatedPacketSchedulerAlgo::*;
-        match self {
-            MinRTT => write!(f, "MinRTT"),
-            RoundRobin => write!(f, "RoundRobin"),
-            SAECF => write!(f, "SA-ECF"),
-        }
-    }
-}
 
 /// Wraps a packet or frame scheduler.
 #[derive(Debug)]
@@ -251,8 +206,6 @@ pub enum SchedulerImpl {
     Packet(Box<dyn PacketScheduler>),
     /// A frame scheduler.
     Frame(Box<dyn FrameScheduler>),
-    /// A simulated packet scheduler (using frame scheduler framework)
-    SimPacket(Box<dyn SimulatedPacketScheduler>),
 }
 
 impl SchedulerImpl {
@@ -265,11 +218,6 @@ impl SchedulerImpl {
     pub fn is_frame_algo(&self) -> bool {
         matches!(self, Self::Frame(_))
     }
-
-    ///
-    pub fn is_sim_packet_algo(&self) -> bool {
-        matches!(self, Self::SimPacket(_))
-    }
 }
 
 /// Select usage of a packet or a frame multipath scheduler.
@@ -279,8 +227,6 @@ pub enum SchedulerAlgo {
     PacketScheduler(PacketSchedulerAlgo),
     /// Use a frame multipath scheduler
     FrameScheduler(FrameSchedulerAlgo),
-    ///
-    SimulatedPacketScheduler(SimulatedPacketSchedulerAlgo),
 }
 
 impl Default for SchedulerAlgo {
@@ -294,7 +240,6 @@ impl From<SchedulerAlgo> for SchedulerImpl {
         match algo {
             SchedulerAlgo::PacketScheduler(algo) => algo.into(),
             SchedulerAlgo::FrameScheduler(algo) => algo.into(),
-            SchedulerAlgo::SimulatedPacketScheduler(algo) => algo.into(),
         }
     }
 }
@@ -348,22 +293,6 @@ impl From<FrameSchedulerAlgo> for SchedulerImpl {
             FrameSchedulerAlgo::ACKSamePath => SchedulerImpl::Frame(Box::new(
                 acksamepath::ACKSamePath::default(),
             )),
-        }
-    }
-}
-
-impl From<SimulatedPacketSchedulerAlgo> for SchedulerImpl {
-    fn from(algo: SimulatedPacketSchedulerAlgo) -> Self {
-        match algo {
-            SimulatedPacketSchedulerAlgo::MinRTT => {
-                SchedulerImpl::SimPacket(Box::new(minrtt::MinRTT::default()))
-            },
-            SimulatedPacketSchedulerAlgo::RoundRobin => SchedulerImpl::SimPacket(
-                Box::new(roundrobin::RoundRobin::default()),
-            ),
-            SimulatedPacketSchedulerAlgo::SAECF => {
-                SchedulerImpl::SimPacket(Box::new(saecf::SAECF::default()))
-            },
         }
     }
 }

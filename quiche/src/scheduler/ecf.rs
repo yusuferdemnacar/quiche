@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, fmt::Debug, rc::Rc, result};
 
 use crate::{
     scheduler::{
-        DataToken, MPConnState, MPPath, MPStream, SimulatedPacketScheduler,
+        DataToken, MPConnState, MPPath, MPStream,
     },
     Error,
 };
@@ -70,48 +70,6 @@ impl super::FrameScheduler for ECF {
         }
 
         Ok(())
-    }
-}
-
-impl SimulatedPacketScheduler for ECF {
-    fn next_path(
-        &mut self, state: &mut MPConnState, epoch: usize,
-    ) -> crate::Result<(usize, DataToken)> {
-        todo!()
-        // // The fastest path by RTT
-        // let pf_pid = self.pf_pid(state)?;
-        // let ps_pid = self.ps_pid(state, pf_pid);
-
-        // // Schedule control frames on the fastest path
-        // state
-        //     .paths
-        //     .get_mut(&pf_pid)
-        //     .unwrap()
-        //     .control_queue
-        //     .append(&mut state.unassigned_control_frames);
-
-        // // All streams with data to send
-        // let streams = self.streams(state);
-
-        // let pf = state.paths.get(&pf_pid).unwrap();
-        // let ps = ps_pid.map(|pid| state.paths.get(&pid).unwrap());
-        // let result = self.ecf(&streams, self.prev_stream_id, &pf, &ps);
-
-        // match result {
-        //     Some((pid, stream_id)) => {
-        //         self.prev_stream_id = stream_id;
-
-        //         let token = DataToken::Stream {
-        //             stream_id,
-        //             length: None,
-        //             offset: None,
-        //             epoch,
-        //         };
-
-        //         Ok((pid, token))
-        //     },
-        //     None => Err(Error::Done),
-        // }
     }
 }
 

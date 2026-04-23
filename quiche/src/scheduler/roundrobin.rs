@@ -176,38 +176,3 @@ impl super::FrameScheduler for RoundRobin {
         Ok(())
     }
 }
-
-impl super::SimulatedPacketScheduler for RoundRobin {
-    fn next_path(
-        &mut self, state: &mut super::MPConnState, epoch: usize,
-    ) -> crate::Result<(usize, DataToken)> {
-        todo!()
-        //     let pid = state
-        //         .next_path_roundrobin(self.prev_pid)
-        //         .ok_or(Error::Done)?;
-        //     if state.paths.get(&pid).unwrap().cwnd_av == 0 {
-        //         // The next path may have data available; need to check that one first
-        //         return Err(Error::Done);
-        //     }
-        //     let sid = state.highest_prio_stream().ok_or(Error::Done)?;
-
-        //     // TODO: I would like to say "send a single (or n) packet(s) with as much stream data as possible (in each)"
-        //     Ok((
-        //         pid,
-        //         DataToken::Stream {
-        //             sid: Some(sid),
-        //             len: None,
-        //             off: None,
-        //             epoch,
-        //         },
-        //     ))
-
-        // /// Iterate over all paths in a round-robin fashion.
-        // pub fn next_path_roundrobin(&self, prev_pid: usize) -> Option<usize> {
-        //     match self.paths.range((prev_pid)..).next() {
-        //         Some((k, _)) => Some(*k),
-        //         None => self.paths.first_key_value().map(|(k, _)| *k),
-        //     }
-        // }
-    }
-}

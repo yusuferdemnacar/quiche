@@ -231,14 +231,6 @@ impl super::FrameScheduler for MinRTT {
     }
 }
 
-impl super::SimulatedPacketScheduler for MinRTT {
-    fn next_path(
-        &mut self, _state: &mut super::MPConnState, _epoch: usize,
-    ) -> crate::Result<(usize, DataToken)> {
-        todo!()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

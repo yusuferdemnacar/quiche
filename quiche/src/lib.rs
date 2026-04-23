@@ -5018,16 +5018,6 @@ impl Connection {
                         _ => (),
                     }
                 }
-                scheduler::SchedulerImpl::SimPacket(ref mut scheduler) => {
-                    // for epoch in 0..usize::MAX {
-                    //     let (pid, token) = match scheduler.next_path(&mut state, epoch) {
-                    //         Ok(v) => v,
-                    //         Err(Error::Done) => break, // done scheduling
-                    //         Err(e) => return Err(e),
-                    //     };
-                    //     state.push_back_token(pid, epoch, token)?;
-                    // }
-                },
             }
 
             // trace!("[Scheduler {i}] {} => {}", initial_state_str.as_ref().unwrap(), state);
