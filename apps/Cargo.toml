@@ -29,7 +29,7 @@ log = "0.4"
 ring = "0.16"
 quiche = { path = "../quiche" }
 libc = "0.2"
-nix = "0"
+nix = "0.26"
 slab = "0.4"
 itertools = "0.10"
 
