@@ -410,6 +410,7 @@ use std::convert::TryInto;
 use std::time;
 
 use std::net::SocketAddr;
+use std::time::Instant;
 
 use std::str::FromStr;
 
@@ -1507,6 +1508,9 @@ pub struct Connection {
 
     // The Instant at the creation of this connection. Used for OWD frames.
     created_at: std::time::Instant,
+
+    /// File to store timing logs in
+    pub timestamp_log: Option<std::io::BufWriter<std::fs::File>>,
 }
 
 /// Creates a new server-side connection.
@@ -2005,6 +2009,20 @@ impl Connection {
             dcid_seq_to_abandon: VecDeque::new(),
 
             created_at: time::Instant::now(),
+
+            timestamp_log: std::env::var("TIMESTAMP_LOG").ok().and_then(|path| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .ok()
+                    .map(|f| {
+                        let mut w = std::io::BufWriter::new(f);
+                        use std::io::Write;
+                        let _ = writeln!(w, "timestamp,name,duration");
+                        w
+                    })
+            }),
         };
 
         // Don't support multipath with zero-length CIDs.
@@ -2075,6 +2093,29 @@ impl Connection {
         });
 
         Ok(conn)
+    }
+
+    fn log_timestamp(&mut self, record: std::fmt::Arguments) {
+        if let Some(ref mut f) = self.timestamp_log {
+            use std::io::Write;
+            let _ = writeln!(f, "{}", record);
+        }
+    }
+
+    pub fn log_timestamp_values(
+        &mut self, duration: time::Duration, name: String,
+        timestamp: std::time::SystemTime,
+    ) {
+        let unix_secs = timestamp
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        self.log_timestamp(format_args!(
+            "{},{},{}",
+            unix_secs,
+            name,
+            duration.as_nanos()
+        ));
     }
 
     /// Sets keylog output to the designated [`Writer`].
@@ -3465,6 +3506,11 @@ impl Connection {
         &mut self, out: &mut [u8], from: Option<SocketAddr>,
         to: Option<SocketAddr>, instructions: Option<SendInstructions>,
     ) -> Result<(usize, SendInfo)> {
+        let timer = match self.timestamp_log {
+            Some(_) => Some(Instant::now()),
+            None => None,
+        };
+
         if out.is_empty() {
             return Err(Error::BufferTooShort);
         }
@@ -3588,6 +3634,14 @@ impl Connection {
             at: send_path.recovery.get_packet_send_time(),
         };
 
+        if let Some(start_time) = timer {
+            self.log_timestamp_values(
+                start_time.elapsed(),
+                String::from("send_on_path_with_instructions()"),
+                std::time::SystemTime::now(),
+            );
+        }
+
         Ok((done, info))
     }
 
@@ -3603,6 +3657,11 @@ impl Connection {
         &mut self, out: &mut [u8], send_pid: usize, has_initial: bool,
         now: time::Instant, instructions: Option<SendInstructions>,
     ) -> Result<(packet::Type, usize)> {
+        let timer = match self.timestamp_log {
+            Some(_) => Some(Instant::now()),
+            None => None,
+        };
+
         if out.is_empty() {
             return Err(Error::BufferTooShort);
         }
@@ -4980,6 +5039,14 @@ impl Connection {
             self.ack_eliciting_sent = true;
         }
 
+        if let Some(start_time) = timer {
+            self.log_timestamp_values(
+                start_time.elapsed(),
+                String::from("send_single_with_instructions()"),
+                std::time::SystemTime::now(),
+            );
+        }
+
         Ok((pkt_type, written))
     }
 
@@ -4992,6 +5059,11 @@ impl Connection {
 
     /// Execute a frame-based scheduling round.
     pub fn run_frame_schedulers(&mut self, schedulers: &mut [scheduler::SchedulerImpl]) -> Result<()> {
+        let timer = match self.timestamp_log {
+            Some(_) => Some(Instant::now()),
+            None => None,
+        };
+
         if self.is_draining() {
             return Ok(())
         }
@@ -5033,19 +5105,32 @@ impl Connection {
 
         state.finalize();
 
+        if let Some(start_time) = timer {
+            self.log_timestamp_values(
+                start_time.elapsed(),
+                String::from("run_frame_schedulers()"),
+                std::time::SystemTime::now(),
+            );
+        }
+
         Ok(())
     }
 
     /// Return the next path to send on when using a frame scheduler.
-    pub fn frame_scheduler_send_path_id(&self) -> Result<(usize, SocketAddr, SocketAddr)> {
-        let (pid, path) = self.paths.get_active_with_pid().ok_or(Error::InvalidState)?;
+    pub fn frame_scheduler_send_path_id(
+        &self,
+    ) -> Result<(usize, SocketAddr, SocketAddr)> {
+        let (pid, path) = self
+            .paths
+            .get_active_with_pid()
+            .ok_or(Error::InvalidState)?;
         match self.write_pkt_type(pid) {
             Ok(Type::Short) => (),
             Err(Error::Done) => (),
             v => {
                 trace!("send_path_id: {pid}, in handshake: {v:?}");
                 return Ok((pid, path.local_addr(), path.peer_addr()));
-            }
+            },
         }
 
         let probing_pid = self
@@ -5096,13 +5181,18 @@ impl Connection {
 
     /// Send function to use when using a Multipath frame scheduler.
     pub fn frame_scheduler_send(&mut self, out: &mut [u8], send_pid: usize) -> Result<(usize, SendInfo)> {
+        let timer = match self.timestamp_log {
+            Some(_) => Some(Instant::now()),
+            None => None,
+        };
+
         let pkt_type = self.write_pkt_type(send_pid);
 
         let (local_addr, peer_addr, probing_required) = {
             let path = self.paths.get(send_pid)?;
             (Some(path.local_addr()), Some(path.peer_addr()), path.probing_required())
         };
-        match pkt_type {
+        let return_value = match pkt_type {
             Ok(Type::Short) | Err(Error::Done) => {
                 if probing_required {
                     self.send_on_path(out, local_addr, peer_addr)
@@ -5125,7 +5215,17 @@ impl Connection {
                 self.send_on_path(out, local_addr, peer_addr)
             },
             _ => unreachable!(),
+        };
+
+        if let Some(start_time) = timer {
+            self.log_timestamp_values(
+                start_time.elapsed(),
+                String::from("frame_scheduler_send()"),
+                std::time::SystemTime::now(),
+            );
         }
+
+        return_value
     }
 
     fn process_lost_frames(&mut self, epoch: packet::Epoch) {
@@ -5246,6 +5346,10 @@ impl Connection {
         &mut self, out: &mut [u8], send_pid: usize, has_initial: bool,
         now: time::Instant,
     ) -> Result<(packet::Type, usize, SendInfo)> {
+        let timer = match self.timestamp_log {
+            Some(_) => Some(Instant::now()),
+            None => None,
+        };
         //Result<(usize, SendInfo)>
         if out.is_empty() {
             return Err(Error::BufferTooShort);
@@ -6224,16 +6328,22 @@ impl Connection {
         }
 
         let path = self.paths.get_mut(send_pid)?;
-        let send_info = SendInfo{
+        let send_info = SendInfo {
             from: path.local_addr(),
             to: path.peer_addr(),
             at: path.recovery.get_packet_send_time(),
         };
 
+        if let Some(start_time) = timer {
+            self.log_timestamp_values(
+                start_time.elapsed(),
+                String::from("get_packet_for_path()"),
+                std::time::SystemTime::now(),
+            );
+        }
 
         Ok((pkt_type, written, send_info))
     }
-
 
     /// Returns the size of the send quantum, in bytes.
     ///

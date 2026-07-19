@@ -20,6 +20,11 @@ impl super::PacketScheduler for MinRTT {
     fn get_best_path(
         &mut self, conn: &mut Connection,
     ) -> Option<(SocketAddr, SocketAddr, SendInstructions)> {
+        let timer = match conn.timestamp_log {
+            Some(_) => Some(std::time::Instant::now()),
+            None => None,
+        };
+
         if let Some((pid, p)) = super::get_probing_path(conn) {
             log::debug!("MinRTT: probe path {}", pid);
             // self.decisions[pid] += 1;
@@ -77,7 +82,18 @@ impl super::PacketScheduler for MinRTT {
             );
         }
 
-        path.map(|p: &Path| (p.local_addr(), p.peer_addr(), instr))
+        let return_value =
+            path.map(|p: &Path| (p.local_addr(), p.peer_addr(), instr));
+
+        if let Some(start_time) = timer {
+            conn.log_timestamp_values(
+                start_time.elapsed(),
+                String::from("get_best_path()"),
+                std::time::SystemTime::now(),
+            );
+        }
+
+        return_value
     }
 
     fn pop_scheduling_decisions(&mut self) -> super::SchedulingDecisions {
