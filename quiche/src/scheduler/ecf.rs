@@ -145,6 +145,83 @@ impl ECF {
             Some((ps.id(), stream.id()))
         }
     }
+
+    fn packet_get_best_path<'a>(
+        &mut self, conn: &'a Connection,
+    ) -> Option<(usize, &'a Path)> {
+        // TODO pick fast and slow path
+        let pf = match conn
+            .paths
+            .iter()
+            .min_by(|a, b| a.1.recovery.rtt().cmp(&b.1.recovery.rtt()))
+            .map(|(pid, _)| pid)
+            .ok_or(Error::Done)
+        {
+            Ok(v) => v,
+            _ => return None,
+        };
+
+        let pf_available = conn
+            .paths
+            .get(pf)
+            .is_ok_and(|p| p.recovery.cwnd_available() > 0);
+        if pf_available {
+            return conn.paths.get(pf).ok().map(|p| (pf, p));
+        }
+
+        let ps = match conn
+            .paths
+            .iter()
+            .filter(|(_, p)| p.recovery.cwnd_available() > 0)
+            .filter(|(pid, _)| pf != *pid)
+            .min_by(|a, b| a.1.recovery.rtt().cmp(&b.1.recovery.rtt()))
+            .map(|(pid, _)| pid)
+        {
+            Some(v) => v,
+            None => return None,
+        };
+
+        //find the overall amount of stream data left to send
+        let k: u64 = conn
+            .streams
+            .iter_streams()
+            .map(|s| s.1.stats().send_capacity)
+            .sum();
+
+        // Maximum of the rttvars
+        let pf_rttvar = conn.paths.get(pf).unwrap().recovery.rttvar;
+        let ps_rttvar = conn.paths.get(ps).unwrap().recovery.rttvar;
+
+        let pf_cwnd = conn.paths.get(pf).unwrap().recovery.cwnd();
+        let ps_cwnd = conn.paths.get(ps).unwrap().recovery.cwnd();
+
+        let delta = std::cmp::max(pf_rttvar, ps_rttvar).as_micros() as u64;
+
+        let n = 1 + (k / pf_cwnd as u64);
+        let beta = if self.waiting { 4 } else { 0 };
+
+        let pf_rtt =
+            conn.paths.get(pf).unwrap().recovery.rtt().as_micros() as u64;
+        let ps_rtt =
+            conn.paths.get(ps).unwrap().recovery.rtt().as_micros() as u64;
+
+        if n * pf_rtt < (1 + beta) * (ps_rtt + delta) {
+            if ((k as f64 / ps_cwnd as f64) * ps_rtt as f64) as u64
+                >= 2 * pf_rtt + delta
+            {
+                trace!("ECF: waits for pf: {n}*pf_rtt < {}*ps_rtt", 1 + beta);
+                self.waiting = true;
+                None
+            } else {
+                trace!("ECF: uses ps [A]");
+                Some((ps, conn.paths.get(ps).unwrap()))
+            }
+        } else {
+            trace!("ECF: uses ps [B]");
+            self.waiting = false;
+            Some((ps, conn.paths.get(ps).unwrap()))
+        }
+    }
 }
 
 impl super::PacketScheduler for ECF {
