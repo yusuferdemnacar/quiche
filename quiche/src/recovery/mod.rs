@@ -109,7 +109,7 @@ pub struct Recovery {
 
     smoothed_rtt: Option<Duration>,
 
-    rttvar: Duration,
+    pub rttvar: Duration,
 
     minmax_filter: minmax::Minmax<Duration>,
 

@@ -1,11 +1,12 @@
 use std::{collections::BTreeMap, rc::Rc, time::Duration};
 
 use crate::{
-    scheduler::{
-        DataToken, MPConnState, MPPath, MPStream,
-    },
-    Error,
+    path::Path,
+    scheduler::{DataToken, MPConnState, MPPath, MPStream},
+    Connection, Error, SendInstructions,
 };
+
+const IDLE_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Default)]
 pub struct ECF {
@@ -143,5 +144,95 @@ impl ECF {
             self.waiting = false;
             Some((ps.id(), stream.id()))
         }
+    }
+}
+
+impl super::PacketScheduler for ECF {
+    fn get_best_path(
+        &mut self, conn: &mut crate::Connection,
+    ) -> Option<(
+        std::net::SocketAddr,
+        std::net::SocketAddr,
+        crate::SendInstructions,
+    )> {
+        let timer = if conn.timestamp_log.is_some() {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+
+        if let Some((pid, p)) = super::get_probing_path(conn) {
+            log::debug!("MinRTT: probe path {}", pid);
+            // self.decisions[pid] += 1;
+            // Possibly sends stream data along with PATH_RESPONSE
+            return Some((
+                p.local_addr(),
+                p.peer_addr(),
+                SendInstructions::all(),
+            ));
+        }
+
+        if let Some(p) = super::probe_idle_paths(conn, IDLE_PROBE_TIMEOUT) {
+            // self.decisions[p.0] += 1;
+            return Some((p.1, p.2, SendInstructions::all()));
+        }
+
+        let best_path = self.packet_get_best_path(conn);
+        let acks_path = super::get_path_with_queued_acks(conn);
+
+        let (pid, path, instr) = match (best_path, acks_path) {
+            (Some((best_pid, _)), Some((acks_pid, p))) => {
+                if best_pid == acks_pid {
+                    (acks_pid, Some(p), SendInstructions::all())
+                } else {
+                    (acks_pid, Some(p), SendInstructions::only_acks())
+                }
+            },
+
+            (Some((pid, p)), None) => (pid, Some(p), SendInstructions::all()),
+
+            (None, Some((pid, p))) => {
+                (pid, Some(p), SendInstructions::only_acks())
+            },
+
+            _ => (0, None, SendInstructions::all()),
+        };
+
+        if path.is_some() {
+            // self.decisions[pid] += 1;
+        }
+
+        if log_enabled!(log::Level::Debug) {
+            let best_pid = best_path.map(|(pid, _)| pid);
+            let acks_pid = acks_path.map(|(pid, _)| pid);
+            let decision = if path.is_some() {
+                format!("{} {:?}", pid, instr)
+            } else {
+                "None".to_string()
+            };
+            log::debug!(
+                "MinRTT: select P{} (best={:?} acks={:?})",
+                decision,
+                best_pid,
+                acks_pid
+            );
+        }
+
+        let return_value =
+            path.map(|p: &Path| (p.local_addr(), p.peer_addr(), instr));
+
+        if let Some(start_time) = timer {
+            conn.log_timestamp_values(
+                start_time.elapsed(),
+                String::from("get_best_path()"),
+                std::time::SystemTime::now(),
+            );
+        }
+
+        return_value
+    }
+
+    fn pop_scheduling_decisions(&mut self) -> super::SchedulingDecisions {
+        todo!()
     }
 }

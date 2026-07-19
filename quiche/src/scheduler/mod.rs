@@ -74,6 +74,8 @@ pub enum PacketSchedulerAlgo {
     MinRTT,
     /// RoundRobin Packet Scheduler
     RoundRobin,
+    /// ECF Packet Scheduler
+    ECF,
 }
 
 impl std::str::FromStr for PacketSchedulerAlgo {
@@ -85,6 +87,7 @@ impl std::str::FromStr for PacketSchedulerAlgo {
             "min-rtt" => Ok(MinRTT),
             "roundrobin" => Ok(RoundRobin),
             "round-robin" => Ok(RoundRobin),
+            "ecf" => Ok(ECF),
             _ => Err(crate::Error::MultipathScheduler),
         }
     }
@@ -96,6 +99,7 @@ impl std::fmt::Display for PacketSchedulerAlgo {
         match self {
             MinRTT => write!(f, "MinRTT"),
             RoundRobin => write!(f, "RoundRobin"),
+            ECF => write!(f, "ECF"),
         }
     }
 }
@@ -235,6 +239,9 @@ impl From<PacketSchedulerAlgo> for SchedulerImpl {
             },
             PacketSchedulerAlgo::RoundRobin => {
                 SchedulerImpl::Packet(Box::new(roundrobin::RoundRobin::default()))
+            },
+            PacketSchedulerAlgo::ECF => {
+                SchedulerImpl::Packet(Box::new(ecf::ECF::default()))
             },
         }
     }
