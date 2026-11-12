@@ -34,6 +34,7 @@ mod acksamepath;
 mod cffast;
 mod roundrobin;
 mod dgrampath;
+mod redundantdgram;
 mod connstate;
 pub(crate) mod datagrams;
 
@@ -134,6 +135,8 @@ pub enum FrameSchedulerAlgo {
     ACKSamePath,
     /// Sends every datagram on the selected path.
     DgramPath(usize),
+    /// Sends every datagram on every path.
+    RedundantDgram,
 }
 
 impl std::str::FromStr for FrameSchedulerAlgo {
@@ -172,6 +175,7 @@ impl std::str::FromStr for FrameSchedulerAlgo {
                     .map_err(|_| crate::Error::MultipathScheduler)?;
                 Ok(DgramPath(pid))
             },
+            "redundantdgram" => Ok(RedundantDgram),
             _ => Err(crate::Error::MultipathScheduler),
         }
     }
@@ -193,6 +197,7 @@ impl std::fmt::Display for FrameSchedulerAlgo {
             CFFast => write!(f, "CFFast"),
             ACKSamePath => write!(f, "ACKSamePath"),
             DgramPath(pid) => write!(f, "DgramPath-{pid}"),
+            RedundantDgram => write!(f, "RedundantDgram"),
         }
     }
 }
@@ -297,6 +302,9 @@ impl From<FrameSchedulerAlgo> for SchedulerImpl {
             )),
             FrameSchedulerAlgo::DgramPath(pid) => {
                 SchedulerImpl::Frame(Box::new(dgrampath::DgramPath::new(pid)))
+            },
+            FrameSchedulerAlgo::RedundantDgram => {
+                SchedulerImpl::Frame(Box::new(redundantdgram::RedundantDgram))
             },
         }
     }
