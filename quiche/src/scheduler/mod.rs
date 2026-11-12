@@ -33,6 +33,7 @@ mod reinjectstream;
 mod acksamepath;
 mod cffast;
 mod roundrobin;
+mod dgrampath;
 mod connstate;
 pub(crate) mod datagrams;
 
@@ -131,6 +132,8 @@ pub enum FrameSchedulerAlgo {
     CFFast,
     /// Schedlet. Sends ACKs on the corresponding path.
     ACKSamePath,
+    /// Sends every datagram on the selected path.
+    DgramPath(usize),
 }
 
 impl std::str::FromStr for FrameSchedulerAlgo {
@@ -163,6 +166,12 @@ impl std::str::FromStr for FrameSchedulerAlgo {
             },
             "cffast" => Ok(CFFast),
             "acksamepath" => Ok(ACKSamePath),
+            s if s.starts_with("dgrampath-") => {
+                let (_, post) = s.split_at("dgrampath-".len());
+                let pid = usize::from_str(post)
+                    .map_err(|_| crate::Error::MultipathScheduler)?;
+                Ok(DgramPath(pid))
+            },
             _ => Err(crate::Error::MultipathScheduler),
         }
     }
@@ -183,6 +192,7 @@ impl std::fmt::Display for FrameSchedulerAlgo {
             RedundantStream(sid) => write!(f, "RedundantStream-{sid}"),
             CFFast => write!(f, "CFFast"),
             ACKSamePath => write!(f, "ACKSamePath"),
+            DgramPath(pid) => write!(f, "DgramPath-{pid}"),
         }
     }
 }
@@ -285,6 +295,9 @@ impl From<FrameSchedulerAlgo> for SchedulerImpl {
             FrameSchedulerAlgo::ACKSamePath => SchedulerImpl::Frame(Box::new(
                 acksamepath::ACKSamePath::default(),
             )),
+            FrameSchedulerAlgo::DgramPath(pid) => {
+                SchedulerImpl::Frame(Box::new(dgrampath::DgramPath::new(pid)))
+            },
         }
     }
 }

@@ -4,11 +4,15 @@
 use std::collections::HashMap;
 use std::convert::TryInto;
 
+use itertools::Itertools;
+
 use crate::dgram::DatagramQueue;
 use crate::dgram::DatagramQueueElem;
 use crate::frame::Frame;
 
 use super::DataToken;
+use super::MPConnState;
+use super::MPPath;
 
 /// Scheduler view of the DATAGRAM send queue.
 #[derive(Clone, Debug, Default)]
@@ -125,6 +129,41 @@ pub(crate) fn token_cost(
     }
 }
 
+/// The level of standing DATAGRAM tokens (level 0 is left for interventions).
+pub(crate) const STANDING_LEVEL: usize = 1;
+
+/// Returns whether `path` holds a DATAGRAM token.
+pub(crate) fn has_dgram_token(path: &MPPath) -> bool {
+    path.token_queue.levels().into_iter().any(|level| {
+        path.token_queue
+            .iter_level(level)
+            .map_or(false, |mut tokens| {
+                tokens.any(|(_, token)| matches!(token, DataToken::Dgram { .. }))
+            })
+    })
+}
+
+/// Appends the unassigned control frames to path `pid` if it exists, or else to the fastest path with congestion window left (or the fastest path).
+pub(crate) fn assign_control_frames(state: &mut MPConnState, pid: Option<usize>) {
+    let target = match pid {
+        Some(pid) if state.paths.contains_key(&pid) => Some(pid),
+        _ => state
+            .paths
+            .iter()
+            .sorted_by_key(|(_, p)| (p.cwnd_available() <= 0, p.rtt()))
+            .map(|(pid, _)| *pid)
+            .next(),
+    };
+    if let Some(pid) = target {
+        state
+            .paths
+            .get_mut(&pid)
+            .unwrap()
+            .control_queue
+            .append(&mut state.unassigned_control_frames);
+    }
+}
+
 fn range_end(id: u64, count: Option<u64>) -> u64 {
     id.saturating_add(count.unwrap_or(1))
 }
@@ -133,6 +172,7 @@ fn range_end(id: u64, count: Option<u64>) -> u64 {
 pub(crate) mod testing {
     use std::net::SocketAddr;
 
+    use crate::scheduler::SchedulerImpl;
     use crate::testing::Pipe;
 
     fn second_path() -> (SocketAddr, SocketAddr) {
@@ -175,6 +215,56 @@ pub(crate) mod testing {
         pipe.client.set_active(local, peer, true).unwrap();
         pipe.advance().unwrap();
         pipe
+    }
+
+    /// Queues `n` datagrams of 100 bytes on the client.
+    pub fn queue_datagrams(pipe: &mut Pipe, n: u8) {
+        for i in 0..n {
+            pipe.client.dgram_send(&[i; 100]).unwrap();
+        }
+    }
+
+    /// Sets the client's status of the second path, without telling the server.
+    pub fn set_second_path_status(pipe: &mut Pipe, status: crate::PathStatus) {
+        let (local, peer) = second_path();
+        pipe.client
+            .set_path_status(local, peer, status, false)
+            .unwrap();
+    }
+
+    /// Runs the client's schedulers and sends on every path until none has more, as quicheperf does, delivering each packet to the server.
+    pub fn send_round(pipe: &mut Pipe, schedulers: &mut [SchedulerImpl]) {
+        pipe.client.run_frame_schedulers(schedulers).unwrap();
+        let mut out = [0; 1500];
+        for _ in 0..1000 {
+            let pid = match pipe.client.frame_scheduler_send_path_id() {
+                Ok((pid, ..)) => pid,
+                Err(_) => return,
+            };
+            match pipe.client.frame_scheduler_send(&mut out, pid) {
+                Ok((len, info)) => {
+                    let info = crate::RecvInfo {
+                        from: info.from,
+                        to: info.to,
+                    };
+                    pipe.server.recv(&mut out[..len], info).unwrap();
+                },
+                Err(crate::Error::Done) => (),
+                Err(e) => panic!("frame_scheduler_send failed: {:?}", e),
+            }
+        }
+        panic!("the send loop did not end");
+    }
+
+    /// Returns the datagrams the client sent on each path, by path id.
+    pub fn sent_per_path(pipe: &Pipe) -> Vec<usize> {
+        pipe.client.path_stats().map(|s| s.dgram_sent).collect()
+    }
+
+    /// Returns the number of datagrams the server received.
+    pub fn received(pipe: &mut Pipe) -> usize {
+        let mut buf = [0; 1500];
+        std::iter::from_fn(|| pipe.server.dgram_recv(&mut buf).ok()).count()
     }
 }
 
