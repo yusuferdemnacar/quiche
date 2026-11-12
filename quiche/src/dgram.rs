@@ -27,6 +27,8 @@
 use crate::Error;
 use crate::Result;
 
+use itertools::Itertools;
+
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::collections::HashMap;
@@ -75,10 +77,26 @@ impl DatagramQueue {
         }
     }
 
-    pub fn iter(&mut self) -> impl Iterator<Item = &DatagramQueueElem> {
-        self.queue
-            .get_or_insert_with(Default::default)
+    pub fn iter(&self) -> impl Iterator<Item = &DatagramQueueElem> {
+        self.queue.iter().flatten()
+    }
+
+    /// Iterates in id order over the datagrams from `id` on, waiting or with a copy in the cache.
+    pub fn held_from(&self, id: u64) -> impl Iterator<Item = &DatagramQueueElem> {
+        let start = self
+            .queue
+            .as_ref()
+            .map_or(0, |q| q.partition_point(|d| d.id < id));
+        let waiting = self.queue.iter().flat_map(move |q| q.range(start..));
+        let copies = self
+            .cache
             .iter()
+            .flat_map(move |c| c.range(id..).map(|(_, d)| d));
+        copies.merge_by(waiting, |a, b| a.id < b.id)
+    }
+
+    pub fn next_id(&self) -> u64 {
+        self.next_id
     }
 
     pub fn flow_byte_sizes(&mut self) -> &HashMap<u64, usize> {
@@ -150,10 +168,6 @@ impl DatagramQueue {
         self.cache.as_mut()?.remove(&id)
     }
 
-    pub fn peek_id_len(&self, id: u64) -> Option<usize> {
-        self.find(id).map(|d| d.data.len())
-    }
-
     pub fn has_pending(&self) -> bool {
         !self.queue.as_ref().map(|q| q.is_empty()).unwrap_or(true)
     }
@@ -211,13 +225,6 @@ impl DatagramQueue {
             .ok()
     }
 
-    fn find(&self, id: u64) -> Option<&DatagramQueueElem> {
-        match self.position(id) {
-            Some(idx) => self.queue.as_ref()?.get(idx),
-            None => self.cache.as_ref()?.get(&id),
-        }
-    }
-
     fn sub_flow_bytes(&mut self, flow: u64, len: usize) {
         let sizes = self.flow_byte_sizes.get_or_insert_with(HashMap::new);
         if let Some(size) = sizes.get_mut(&flow) {
@@ -246,9 +253,8 @@ mod tests {
         let mut queue = with_flows(&[0, 1, 0, 1]);
 
         assert_eq!(queue.get_id(2).map(|d| d.id), Some(2));
-        assert_eq!(queue.peek_id_len(0), Some(10));
-        assert_eq!(queue.peek_id_len(1), Some(10));
-        assert_eq!(queue.peek_id_len(3), Some(10));
+        let held: Vec<u64> = queue.held_from(0).map(|d| d.id).collect();
+        assert_eq!(held, [0, 1, 2, 3]);
         assert_eq!(queue.byte_size(), 30);
         assert_eq!(queue.flow_byte_sizes().get(&0), Some(&10));
 

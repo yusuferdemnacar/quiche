@@ -1,0 +1,224 @@
+//! The scheduler's view of the DATAGRAM send queue, and how a DATAGRAM token
+//! takes datagrams from it.
+
+use std::collections::HashMap;
+use std::convert::TryInto;
+
+use crate::dgram::DatagramQueue;
+use crate::dgram::DatagramQueueElem;
+use crate::frame::Frame;
+
+use super::DataToken;
+
+/// Scheduler view of the DATAGRAM send queue.
+#[derive(Clone, Debug, Default)]
+pub struct MPDatagrams {
+    count: usize,
+    bytes: usize,
+    flow_bytes: HashMap<u64, usize>,
+    front_id: Option<u64>,
+    next_id: u64,
+}
+
+impl MPDatagrams {
+    pub(crate) fn new(queue: &DatagramQueue) -> Self {
+        Self {
+            count: queue.len(),
+            bytes: queue.byte_size(),
+            flow_bytes: queue.flow_byte_sizes.clone().unwrap_or_default(),
+            front_id: queue.iter().next().map(|d| d.id),
+            next_id: queue.next_id(),
+        }
+    }
+
+    /// Returns the number of datagrams waiting to be sent.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Returns the bytes waiting to be sent.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Returns the bytes waiting to be sent, per flow.
+    pub fn flow_bytes(&self) -> &HashMap<u64, usize> {
+        &self.flow_bytes
+    }
+
+    /// Returns the id of the oldest datagram waiting to be sent.
+    pub fn front_id(&self) -> Option<u64> {
+        self.front_id
+    }
+
+    /// Returns the id the next queued datagram gets.
+    pub fn next_id(&self) -> u64 {
+        self.next_id
+    }
+}
+
+/// Returns the id and length of the datagram a `Dgram { id, count }` token sends next.
+pub(crate) fn next_datagram(
+    queue: &DatagramQueue, id: Option<u64>, count: Option<u64>,
+) -> Option<(u64, usize)> {
+    if count == Some(0) {
+        return None;
+    }
+    let d = match id {
+        None => queue.iter().next(),
+        Some(id) => queue
+            .held_from(id)
+            .next()
+            .filter(|d| d.id < range_end(id, count)),
+    }?;
+    Some((d.id, d.data.len()))
+}
+
+/// Returns what is left of a `Dgram { id, count }` token once it sent or skipped datagram `sent`.
+pub(crate) fn after_send(
+    id: Option<u64>, count: Option<u64>, sent: u64,
+) -> Option<DataToken> {
+    let count = count?;
+    let remaining = match id {
+        None => count.saturating_sub(1),
+        Some(id) => range_end(id, Some(count)).saturating_sub(sent + 1),
+    };
+    (remaining > 0).then(|| DataToken::Dgram {
+        id: id.map(|_| sent + 1),
+        count: Some(remaining),
+    })
+}
+
+/// Returns whether a `Dgram { id, count }` token that found no datagram can find one once more are queued.
+pub(crate) fn may_find_later(
+    id: Option<u64>, count: Option<u64>, next_id: u64,
+) -> bool {
+    match (id, count) {
+        (_, Some(0)) | (None, None) => false,
+        (None, Some(_)) => true,
+        (Some(id), count) => range_end(id, count) > next_id,
+    }
+}
+
+/// Returns the bytes of the DATAGRAM frames a `Dgram { id, count }` token would send now.
+pub(crate) fn token_cost(
+    queue: &DatagramQueue, id: Option<u64>, count: Option<u64>,
+) -> usize {
+    let frame_len = |d: &DatagramQueueElem| {
+        Frame::DatagramHeader {
+            length: d.data.len(),
+            id: None,
+        }
+        .wire_len()
+    };
+    match id {
+        None => queue
+            .iter()
+            .take(count.unwrap_or(1).try_into().unwrap_or(usize::MAX))
+            .map(frame_len)
+            .sum(),
+        Some(id) => queue
+            .held_from(id)
+            .take_while(|d| d.id < range_end(id, count))
+            .map(frame_len)
+            .sum(),
+    }
+}
+
+fn range_end(id: u64, count: Option<u64>) -> u64 {
+    id.saturating_add(count.unwrap_or(1))
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::net::SocketAddr;
+
+    use crate::testing::Pipe;
+
+    fn second_path() -> (SocketAddr, SocketAddr) {
+        ("127.0.0.1:5678".parse().unwrap(), Pipe::server_addr())
+    }
+
+    /// Returns a client and server with two active paths and DATAGRAMs on.
+    pub fn two_path_pipe() -> Pipe {
+        let mut config = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
+        config
+            .load_cert_chain_from_pem_file("examples/cert.crt")
+            .unwrap();
+        config
+            .load_priv_key_from_pem_file("examples/cert.key")
+            .unwrap();
+        config
+            .set_application_protos(&[b"proto1", b"proto2"])
+            .unwrap();
+        config.verify_peer(false);
+        config.set_active_connection_id_limit(3);
+        config.enable_dgram(true, 100, 100);
+        config.set_multipath(true);
+
+        let mut pipe = Pipe::with_config(&mut config).unwrap();
+        pipe.handshake().unwrap();
+
+        let mut scid = [0; 16];
+        crate::rand::rand_bytes(&mut scid);
+        let scid = crate::ConnectionId::from_ref(&scid);
+        pipe.client.new_source_cid(&scid, 1, false).unwrap();
+        let mut scid = [0; 16];
+        crate::rand::rand_bytes(&mut scid);
+        let scid = crate::ConnectionId::from_ref(&scid);
+        pipe.server.new_source_cid(&scid, 1, false).unwrap();
+        pipe.advance().unwrap();
+
+        let (local, peer) = second_path();
+        pipe.client.probe_path(local, peer).unwrap();
+        pipe.advance().unwrap();
+        pipe.client.set_active(local, peer, true).unwrap();
+        pipe.advance().unwrap();
+        pipe
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::two_path_pipe;
+    use super::*;
+    use crate::scheduler::MPConnState;
+
+    #[test]
+    fn token_after_send() {
+        let token = |id, count| Some(DataToken::Dgram { id, count });
+
+        assert_eq!(after_send(None, None, 4), None);
+        assert_eq!(after_send(None, Some(3), 4), token(None, Some(2)));
+        assert_eq!(after_send(None, Some(1), 4), None);
+        assert_eq!(after_send(Some(2), None, 2), None);
+        assert_eq!(after_send(Some(2), Some(5), 4), token(Some(5), Some(2)));
+        assert_eq!(
+            after_send(Some(2), Some(u64::MAX), 4),
+            token(Some(5), Some(u64::MAX - 5))
+        );
+    }
+
+    #[test]
+    fn view_and_cost_follow_the_queue() {
+        let mut pipe = two_path_pipe();
+        pipe.client.dgram_send_to_flow(&[0; 100], 7).unwrap();
+        pipe.client.dgram_send_to_flow(&[0; 50], 8).unwrap();
+
+        let mut state = MPConnState::new(&mut pipe.client);
+        assert_eq!(state.datagrams.count(), 2);
+        assert_eq!(state.datagrams.bytes(), 150);
+        assert_eq!(state.datagrams.flow_bytes().get(&7), Some(&100));
+        assert_eq!(state.datagrams.front_id(), Some(0));
+        assert_eq!(state.datagrams.next_id(), 2);
+
+        let pid = *state.paths.keys().next().unwrap();
+        let before = state.paths[&pid].cwnd_available();
+        let token = DataToken::Dgram {
+            id: None,
+            count: Some(u64::MAX),
+        };
+        let after = state.push_back_token(pid, 1, token).unwrap();
+        assert_eq!(before - after, 103 + 53);
+    }
+}

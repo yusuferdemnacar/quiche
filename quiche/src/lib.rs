@@ -5591,24 +5591,15 @@ impl Connection {
             }
 
             match token {
-                DataToken::Dgram { id } if send_data => {
+                DataToken::Dgram { id, count }
+                    if send_data && (consider_standby_paths || !path.is_standby()) => {
                     if let Some(max_dgram_payload) = max_dgram_len {
-                        let len = if let Some(id) = id {
-                            self.dgram_send_queue.peek_id_len(id)
-                        } else {
-                            self.dgram_send_queue.peek_front_len()
-                        };
-                        if let Some(len) = len {
+                        let next = scheduler::datagrams::next_datagram(&self.dgram_send_queue, id, count);
+                        if let Some((dgram_id, len)) = next {
                             let hdr_off = b.off();
                             let hdr_len = 1 + 2;
                             if (hdr_len + len) <= left {
-                                let data = if let Some(id) = id {
-                                    let e = self.dgram_send_queue.get_id(id).expect("peek_id_len returned Some");
-                                    assert!(e.id == id);
-                                    e
-                                } else {
-                                    self.dgram_send_queue.pop_with_id().expect("peek_front_len returned Some")
-                                };
+                                let data = self.dgram_send_queue.get_id(dgram_id).expect("next_datagram returned Some");
 
                                 let (mut dgram_hdr, mut dgram_payload) = b.split_at(hdr_off + hdr_len,)?;
 
@@ -5626,23 +5617,31 @@ impl Connection {
                                 if push_frame_to_pkt!(b, frames, frame, left) {
                                     ack_eliciting = true;
                                     in_flight = true;
+                                    self.dgram_sent_count += 1;
+                                    path.dgram_sent_count += 1;
+                                    if let Some(token) = scheduler::datagrams::after_send(id, count, dgram_id) {
+                                        path.token_queue.push_back(epoch, token);
+                                    }
                                 } else {
-                                    let token = DataToken::Dgram { id };
                                     warn!("Failed to push, pushing back {token:?}");
                                     path.token_queue.push_front(epoch, token);
                                 }
                             } else if len > max_dgram_payload {
                                 // Will never fit, drop it
                                 debug!("Invalid dgram queued with len>max: {len} > {max_dgram_payload}");
-                                self.dgram_send_queue.pop();
+                                self.dgram_send_queue.get_id(dgram_id);
+                                if let Some(token) = scheduler::datagrams::after_send(id, count, dgram_id) {
+                                    path.token_queue.push_back(epoch, token);
+                                }
                             } else {
-                                let token = DataToken::Dgram { id };
                                 trace!("Dgram does not fit, push back: {token:?}");
                                 path.token_queue.push_front(epoch, token);
                                 break;
                             }
+                        } else if scheduler::datagrams::may_find_later(id, count, self.dgram_send_queue.next_id()) {
+                            path.token_queue.push_unavailable(epoch, token);
                         } else {
-                            warn!("Failed to get dgram for id={id:?}");
+                            debug!("No dgram left for {token:?}");
                         }
                     }
                 },

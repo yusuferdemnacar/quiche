@@ -6,6 +6,7 @@ pub use connstate::{
     DataToken, TokenQueue, MPConnState, MPInflightFrame,
     MPPath, MPStream, MPStreamRange, RangeSet,
 };
+pub use datagrams::MPDatagrams;
 use crate::Connection;
 use crate::Result;
 use crate::SendInfo;
@@ -33,6 +34,7 @@ mod acksamepath;
 mod cffast;
 mod roundrobin;
 mod connstate;
+pub(crate) mod datagrams;
 
 /// Selects the path of the next packet
 pub trait PacketScheduler: Debug + Send + Sync {

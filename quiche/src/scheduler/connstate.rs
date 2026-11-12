@@ -2,6 +2,7 @@
 //!
 use itertools::Itertools;
 
+use super::datagrams::MPDatagrams;
 use crate::frame;
 use crate::frame::Frame;
 use crate::packet;
@@ -55,8 +56,14 @@ pub enum DataToken {
 
     /// Generates QUIC DATAGRAM frames.
     Dgram {
-        /// Optional datagram id.
+        /// If `None`, datagrams are taken from the front of the send queue.
+        /// If `Some(id)`, datagrams are taken in id order from `id` on, including sent ones whose copy is still cached, and datagrams no longer held are skipped.
         id: Option<u64>,
+
+        /// If `None`, a single datagram is sent.
+        /// If `Some(count)`, up to `count` datagrams are sent (with `id`, those below `id` + `count`), and the token is requeued until none remain.
+        /// `Some(u64::MAX)` makes a standing token.
+        count: Option<u64>,
     },
 }
 
@@ -83,7 +90,19 @@ impl std::fmt::Display for DataToken {
                     write!(f, "B")?;
                 }
             },
-            DataToken::Dgram { id } => write!(f, "D{id:?}")?,
+            DataToken::Dgram { id, count } => {
+                write!(f, "D")?;
+                if let Some(id) = id {
+                    write!(f, "@{id}")?;
+                }
+                if let Some(count) = count {
+                    if *count < 999999 {
+                        write!(f, "+{count}")?;
+                    } else {
+                        write!(f, "+Hi")?;
+                    }
+                }
+            },
         };
         Ok(())
     }
@@ -101,8 +120,8 @@ pub struct MPConnState<'a> {
     /// Control frames that the scheduler needs to assign to paths, e.g., ACK_MP.
     pub unassigned_control_frames: VecDeque<Frame>,
 
-    // TODO: datagrams queued for sending
-    // pub datagrams:
+    /// Datagrams queued for sending.
+    pub datagrams: MPDatagrams,
 
     // Wrapping in option to ease tests
     #[allow(clippy::redundant_allocation)]
@@ -172,6 +191,8 @@ impl<'a> MPConnState<'a> {
         let max_data = conn.flow_control.max_data();
         let max_data_capacity = max_data - conn.flow_control.consumed();
 
+        let datagrams = MPDatagrams::new(&conn.dgram_send_queue);
+
         let conn = Rc::new(conn);
 
         let mut paths = BTreeMap::new();
@@ -190,6 +211,7 @@ impl<'a> MPConnState<'a> {
             paths,
             streams,
             unassigned_control_frames,
+            datagrams,
             conn: Some(conn),
             max_data,
             max_data_capacity,
@@ -304,7 +326,18 @@ impl<'a> MPConnState<'a> {
                     prev_cwnd_av, path.cwnd_available,
                     prev_bytes_pending, bytes_pending);
             },
-            DataToken::Dgram { .. } => todo!(),
+            DataToken::Dgram { id, count } => {
+                let cost = self.conn.as_ref().map_or(0, |conn| {
+                    super::datagrams::token_cost(
+                        &conn.dgram_send_queue,
+                        *id,
+                        *count,
+                    )
+                });
+                path.cwnd_available = path
+                    .cwnd_available
+                    .saturating_sub(cost.try_into().unwrap_or(isize::MAX));
+            },
         };
 
         Ok(path.cwnd_available)
