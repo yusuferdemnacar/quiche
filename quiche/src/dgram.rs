@@ -134,39 +134,14 @@ impl DatagramQueue {
     }
 
     pub fn pop_with_id(&mut self) -> Option<DatagramQueueElem> {
-        if let Some(d) = self.queue.as_mut().and_then(|q| q.pop_front()) {
-            self.queue_bytes_size = self.queue_bytes_size.saturating_sub(d.data.len());
-            let flow_byte_size = self.flow_byte_sizes
-                .get_or_insert_with(|| HashMap::new())
-                .entry(d.flow)
-                .or_default().saturating_sub(d.data.len());
-            self.flow_byte_sizes.as_mut().unwrap().insert(d.flow, flow_byte_size);
-
-            let cache = self.cache.get_or_insert_with(Default::default);
-            cache.insert(d.id, d.clone());
-            
-            while cache.keys().max().unwrap_or(&0) - cache.keys().min().unwrap_or(&0) > DGRAM_CACHE_RANGE {
-                cache.pop_first();
-            }
-
-            return Some(d);
-        }
-
-        None
+        self.remove_at(0)
     }
 
     /// If the packet is waiting to be sent, it is poped from the send queue. Otherwise, a copy is returned from the cache.
     pub fn get_id(&mut self, id: u64) -> Option<DatagramQueueElem> {
-        if id >= self.next_id - self.len() as u64 {
-            match self.queue.as_ref()?.binary_search_by_key(&id, |e| e.id) {
-                Ok(idx) => self.queue.as_mut()?.remove(idx),
-                Err(_) => {
-                    warn!("Did not find {id} in queue");
-                    None
-                },
-            }
-        } else {
-            self.cache.as_ref()?.get_key_value(&id).map(|(_, v)| v.clone())
+        match self.position(id) {
+            Some(idx) => self.remove_at(idx),
+            None => self.cache.as_ref()?.get(&id).cloned(),
         }
     }
 
@@ -176,33 +151,7 @@ impl DatagramQueue {
     }
 
     pub fn peek_id_len(&self, id: u64) -> Option<usize> {
-        debug!("peek_id_len({id}): next_id={}, len={}", self.next_id, self.len());
-        if id >= self.next_id {
-            None
-        } else if id >= self.next_id - self.len() as u64 {
-            // 0 1 2 3 4 5
-            // 3 4 5 6 7 8    len=6
-            //             9
-            //   4
-            let idx = id - (self.next_id - self.len() as u64);
-            let e = self.queue
-                .as_ref()?
-                .get(idx as usize);
-            if let Some(e) = e {
-                assert!(e.id == id);
-                Some(e.data.len())
-            } else {
-                None
-            }
-            // self.queue
-            //     .as_ref()?
-            //     .get(index)
-            //     .iter()
-            //     .find(|e| e.id == id)
-            //     .map(|e| e.data.len())
-        } else {
-            self.cache.as_ref()?.get(&id).map(|v| v.data.len())
-        }
+        self.find(id).map(|d| d.data.len())
     }
 
     pub fn has_pending(&self) -> bool {
@@ -213,6 +162,12 @@ impl DatagramQueue {
         if let Some(q) = self.queue.as_mut() {
             q.retain(|d| !f(&d.data));
             self.queue_bytes_size = q.iter().fold(0, |total, d| total + d.data.len());
+
+            let mut flow_byte_sizes = HashMap::new();
+            for d in q.iter() {
+                *flow_byte_sizes.entry(d.flow).or_default() += d.data.len();
+            }
+            self.flow_byte_sizes = Some(flow_byte_sizes);
         }
     }
 
@@ -226,5 +181,101 @@ impl DatagramQueue {
 
     pub fn byte_size(&self) -> usize {
         self.queue_bytes_size
+    }
+
+    /// Takes the datagram at `idx` out of the queue and keeps a copy in the cache.
+    fn remove_at(&mut self, idx: usize) -> Option<DatagramQueueElem> {
+        let d = self.queue.as_mut()?.remove(idx)?;
+        self.queue_bytes_size =
+            self.queue_bytes_size.saturating_sub(d.data.len());
+        self.sub_flow_bytes(d.flow, d.data.len());
+
+        let cache = self.cache.get_or_insert_with(Default::default);
+        cache.insert(d.id, d.clone());
+        while let (Some((&oldest, _)), Some((&newest, _))) =
+            (cache.first_key_value(), cache.last_key_value())
+        {
+            if newest - oldest <= DGRAM_CACHE_RANGE {
+                break;
+            }
+            cache.pop_first();
+        }
+
+        Some(d)
+    }
+
+    fn position(&self, id: u64) -> Option<usize> {
+        self.queue
+            .as_ref()?
+            .binary_search_by_key(&id, |d| d.id)
+            .ok()
+    }
+
+    fn find(&self, id: u64) -> Option<&DatagramQueueElem> {
+        match self.position(id) {
+            Some(idx) => self.queue.as_ref()?.get(idx),
+            None => self.cache.as_ref()?.get(&id),
+        }
+    }
+
+    fn sub_flow_bytes(&mut self, flow: u64, len: usize) {
+        let sizes = self.flow_byte_sizes.get_or_insert_with(HashMap::new);
+        if let Some(size) = sizes.get_mut(&flow) {
+            *size = size.saturating_sub(len);
+            if *size == 0 {
+                sizes.remove(&flow);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_flows(flows: &[u64]) -> DatagramQueue {
+        let mut queue = DatagramQueue::new(10);
+        for (i, flow) in flows.iter().enumerate() {
+            queue.push_to_flow(vec![i as u8; 10], *flow).unwrap();
+        }
+        queue
+    }
+
+    #[test]
+    fn take_by_id_out_of_order() {
+        let mut queue = with_flows(&[0, 1, 0, 1]);
+
+        assert_eq!(queue.get_id(2).map(|d| d.id), Some(2));
+        assert_eq!(queue.peek_id_len(0), Some(10));
+        assert_eq!(queue.peek_id_len(1), Some(10));
+        assert_eq!(queue.peek_id_len(3), Some(10));
+        assert_eq!(queue.byte_size(), 30);
+        assert_eq!(queue.flow_byte_sizes().get(&0), Some(&10));
+
+        assert_eq!(queue.pop_with_id().map(|d| d.id), Some(0));
+        assert_eq!(queue.get_id(3).map(|d| d.id), Some(3));
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn take_by_id_keeps_copy() {
+        let mut queue = with_flows(&[0]);
+
+        assert_eq!(queue.get_id(0).map(|d| d.id), Some(0));
+        assert_eq!(queue.len(), 0);
+        assert_eq!(queue.get_id(0).map(|d| d.id), Some(0));
+
+        queue.pop_cache(0);
+        assert!(queue.get_id(0).is_none());
+    }
+
+    #[test]
+    fn purge_updates_flow_bytes() {
+        let mut queue = with_flows(&[0, 1, 0]);
+
+        queue.purge(|d| d[0] == 1);
+        assert_eq!(queue.byte_size(), 20);
+        assert_eq!(queue.flow_byte_sizes().get(&0), Some(&20));
+        assert_eq!(queue.flow_byte_sizes().get(&1), None);
     }
 }
