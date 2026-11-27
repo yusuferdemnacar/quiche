@@ -64,7 +64,21 @@ pub enum DataToken {
         /// If `Some(count)`, up to `count` datagrams are sent (with `id`, those below `id` + `count`), and the token is requeued until none remain.
         /// `Some(u64::MAX)` makes a standing token.
         count: Option<u64>,
+
+        /// What to do with datagrams the peer has already acknowledged.
+        /// Only matters with `Some(id)`, since the front of the send queue holds only datagrams not sent yet.
+        acked: AckedDgrams,
     },
+}
+
+/// What a `DataToken::Dgram` does with datagrams the peer has already acknowledged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AckedDgrams {
+    /// Skips them, as a stream token skips acknowledged bytes.
+    Skip,
+
+    /// Sends them as well, while their copy is still cached.
+    Send,
 }
 
 impl std::fmt::Display for DataToken {
@@ -90,7 +104,7 @@ impl std::fmt::Display for DataToken {
                     write!(f, "B")?;
                 }
             },
-            DataToken::Dgram { id, count } => {
+            DataToken::Dgram { id, count, acked } => {
                 write!(f, "D")?;
                 if let Some(id) = id {
                     write!(f, "@{id}")?;
@@ -101,6 +115,10 @@ impl std::fmt::Display for DataToken {
                     } else {
                         write!(f, "+Hi")?;
                     }
+                }
+                // `*` marks a token that also sends acknowledged datagrams.
+                if *acked == AckedDgrams::Send {
+                    write!(f, "*")?;
                 }
             },
         };
@@ -326,12 +344,13 @@ impl<'a> MPConnState<'a> {
                     prev_cwnd_av, path.cwnd_available,
                     prev_bytes_pending, bytes_pending);
             },
-            DataToken::Dgram { id, count } => {
+            DataToken::Dgram { id, count, acked } => {
                 let cost = self.conn.as_ref().map_or(0, |conn| {
                     super::datagrams::token_cost(
                         &conn.dgram_send_queue,
                         *id,
                         *count,
+                        *acked,
                     )
                 });
                 path.cwnd_available = path

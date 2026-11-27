@@ -44,11 +44,19 @@ pub struct DatagramQueueElem {
     pub data: Vec<u8>,
     pub flow: u64,
     pub queued_at: Instant,
+    /// Whether the peer has acknowledged this datagram, which only a sent copy in the cache can be.
+    pub acked: bool,
 }
 
 impl DatagramQueueElem {
     fn new(id: u64, data: Vec<u8>, flow: u64) -> DatagramQueueElem {
-        DatagramQueueElem { id, data, flow, queued_at: Instant::now() }
+        DatagramQueueElem {
+            id,
+            data,
+            flow,
+            queued_at: Instant::now(),
+            acked: false,
+        }
     }
 }
 
@@ -166,6 +174,20 @@ impl DatagramQueue {
     // Return and remove the packet with `id` from the datagram cache
     pub fn pop_cache(&mut self, id: u64) -> Option<DatagramQueueElem> {
         self.cache.as_mut()?.remove(&id)
+    }
+
+    /// Marks the cached copy of datagram `id` as acknowledged by the peer.
+    pub fn mark_acked(&mut self, id: u64) {
+        if let Some(d) = self.cache.as_mut().and_then(|c| c.get_mut(&id)) {
+            d.acked = true;
+        }
+    }
+
+    /// Drops the acknowledged copies below `id`, or all of them if `id` is `None`.
+    pub fn drop_acked_below(&mut self, id: Option<u64>) {
+        if let Some(cache) = self.cache.as_mut() {
+            cache.retain(|&k, d| !d.acked || id.map_or(false, |id| k >= id));
+        }
     }
 
     pub fn has_pending(&self) -> bool {

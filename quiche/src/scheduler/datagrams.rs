@@ -10,9 +10,11 @@ use crate::dgram::DatagramQueue;
 use crate::dgram::DatagramQueueElem;
 use crate::frame::Frame;
 
+use super::AckedDgrams;
 use super::DataToken;
 use super::MPConnState;
 use super::MPPath;
+use super::TokenQueue;
 
 /// Scheduler view of the DATAGRAM send queue.
 #[derive(Clone, Debug, Default)]
@@ -61,26 +63,35 @@ impl MPDatagrams {
     }
 }
 
-/// Returns the id and length of the datagram a `Dgram { id, count }` token sends next.
+/// Iterates in id order over the datagrams a token bookmarked at `id` can send: those held from `id` on, without the acknowledged ones if `acked` is `Skip`.
+fn sendable_from(
+    queue: &DatagramQueue, id: u64, acked: AckedDgrams,
+) -> impl Iterator<Item = &DatagramQueueElem> {
+    queue
+        .held_from(id)
+        .filter(move |d| acked == AckedDgrams::Send || !d.acked)
+}
+
+/// Returns the id and length of the datagram a `Dgram { id, count, acked }` token sends next.
 pub(crate) fn next_datagram(
     queue: &DatagramQueue, id: Option<u64>, count: Option<u64>,
+    acked: AckedDgrams,
 ) -> Option<(u64, usize)> {
     if count == Some(0) {
         return None;
     }
     let d = match id {
         None => queue.iter().next(),
-        Some(id) => queue
-            .held_from(id)
+        Some(id) => sendable_from(queue, id, acked)
             .next()
             .filter(|d| d.id < range_end(id, count)),
     }?;
     Some((d.id, d.data.len()))
 }
 
-/// Returns what is left of a `Dgram { id, count }` token once it sent or skipped datagram `sent`.
+/// Returns what is left of a `Dgram { id, count, acked }` token once it sent or skipped datagram `sent`.
 pub(crate) fn after_send(
-    id: Option<u64>, count: Option<u64>, sent: u64,
+    id: Option<u64>, count: Option<u64>, acked: AckedDgrams, sent: u64,
 ) -> Option<DataToken> {
     let count = count?;
     let remaining = match id {
@@ -90,6 +101,7 @@ pub(crate) fn after_send(
     (remaining > 0).then(|| DataToken::Dgram {
         id: id.map(|_| sent + 1),
         count: Some(remaining),
+        acked,
     })
 }
 
@@ -104,9 +116,10 @@ pub(crate) fn may_find_later(
     }
 }
 
-/// Returns the bytes of the DATAGRAM frames a `Dgram { id, count }` token would send now.
+/// Returns the bytes of the DATAGRAM frames a `Dgram { id, count, acked }` token would send now.
 pub(crate) fn token_cost(
     queue: &DatagramQueue, id: Option<u64>, count: Option<u64>,
+    acked: AckedDgrams,
 ) -> usize {
     let frame_len = |d: &DatagramQueueElem| {
         Frame::DatagramHeader {
@@ -121,8 +134,7 @@ pub(crate) fn token_cost(
             .take(count.unwrap_or(1).try_into().unwrap_or(usize::MAX))
             .map(frame_len)
             .sum(),
-        Some(id) => queue
-            .held_from(id)
+        Some(id) => sendable_from(queue, id, acked)
             .take_while(|d| d.id < range_end(id, count))
             .map(frame_len)
             .sum(),
@@ -141,6 +153,53 @@ pub(crate) fn has_dgram_token(path: &MPPath) -> bool {
                 tokens.any(|(_, token)| matches!(token, DataToken::Dgram { .. }))
             })
     })
+}
+
+/// Returns the lowest bookmark among the DATAGRAM tokens in `token_queues` that send acknowledged datagrams, or `None` if there is none.
+pub(crate) fn lowest_send_bookmark<'a>(
+    token_queues: impl Iterator<Item = &'a TokenQueue>,
+) -> Option<u64> {
+    token_queues
+        .flat_map(|queue| {
+            queue.levels().into_iter().flat_map(move |level| {
+                queue.iter_level(level).into_iter().flatten()
+            })
+        })
+        .filter_map(|(_, token)| match token {
+            DataToken::Dgram {
+                id: Some(id),
+                acked: AckedDgrams::Send,
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .min()
+}
+
+/// Gives every path without a DATAGRAM token a standing one, bookmarked at the oldest datagram still waiting, which does `acked` with datagrams the peer has already acknowledged.
+pub(crate) fn push_standing_dgram_tokens(
+    state: &mut MPConnState, acked: AckedDgrams,
+) -> crate::Result<()> {
+    let start = state
+        .datagrams
+        .front_id()
+        .unwrap_or_else(|| state.datagrams.next_id());
+    let pids: Vec<usize> = state
+        .paths
+        .iter()
+        .filter(|(_, path)| !has_dgram_token(path))
+        .map(|(pid, _)| *pid)
+        .collect();
+    for pid in pids {
+        let token = DataToken::Dgram {
+            id: Some(start),
+            count: Some(u64::MAX),
+            acked,
+        };
+        state.push_back_token(pid, STANDING_LEVEL, token)?;
+    }
+
+    Ok(())
 }
 
 /// Appends the unassigned control frames to path `pid` if it exists, or else to the fastest path with congestion window left (or the fastest path).
@@ -213,6 +272,8 @@ pub(crate) mod testing {
         pipe.client.probe_path(local, peer).unwrap();
         pipe.advance().unwrap();
         pipe.client.set_active(local, peer, true).unwrap();
+        // As quicheperf's server does once a new path is validated.
+        pipe.server.set_active(peer, local, true).unwrap();
         pipe.advance().unwrap();
         pipe
     }
@@ -229,6 +290,14 @@ pub(crate) mod testing {
         let (local, peer) = second_path();
         pipe.client
             .set_path_status(local, peer, status, false)
+            .unwrap();
+    }
+
+    /// Abandons the client's second path.
+    pub fn abandon_second_path(pipe: &mut Pipe) {
+        let (local, peer) = second_path();
+        pipe.client
+            .abandon_path(local, peer, 0, b"gone".to_vec())
             .unwrap();
     }
 
@@ -276,16 +345,31 @@ mod tests {
 
     #[test]
     fn token_after_send() {
-        let token = |id, count| Some(DataToken::Dgram { id, count });
+        let skip = AckedDgrams::Skip;
+        let token =
+            |id, count, acked| Some(DataToken::Dgram { id, count, acked });
 
-        assert_eq!(after_send(None, None, 4), None);
-        assert_eq!(after_send(None, Some(3), 4), token(None, Some(2)));
-        assert_eq!(after_send(None, Some(1), 4), None);
-        assert_eq!(after_send(Some(2), None, 2), None);
-        assert_eq!(after_send(Some(2), Some(5), 4), token(Some(5), Some(2)));
+        assert_eq!(after_send(None, None, skip, 4), None);
         assert_eq!(
-            after_send(Some(2), Some(u64::MAX), 4),
-            token(Some(5), Some(u64::MAX - 5))
+            after_send(None, Some(3), skip, 4),
+            token(None, Some(2), skip)
+        );
+        assert_eq!(after_send(None, Some(1), skip, 4), None);
+        assert_eq!(after_send(Some(2), None, skip, 2), None);
+        assert_eq!(
+            after_send(Some(2), Some(5), skip, 4),
+            token(Some(5), Some(2), skip)
+        );
+        assert_eq!(
+            after_send(Some(2), Some(u64::MAX), skip, 4),
+            token(Some(5), Some(u64::MAX - 5), skip)
+        );
+
+        // A `Send` token stays `Send` when it is requeued.
+        let send = AckedDgrams::Send;
+        assert_eq!(
+            after_send(Some(2), Some(u64::MAX), send, 4),
+            token(Some(5), Some(u64::MAX - 5), send)
         );
     }
 
@@ -307,6 +391,7 @@ mod tests {
         let token = DataToken::Dgram {
             id: None,
             count: Some(u64::MAX),
+            acked: AckedDgrams::Skip,
         };
         let after = state.push_back_token(pid, 1, token).unwrap();
         assert_eq!(before - after, 103 + 53);

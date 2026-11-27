@@ -3,7 +3,7 @@
 use crate::packet::Epoch;
 use crate::path::Path;
 pub use connstate::{
-    DataToken, TokenQueue, MPConnState, MPInflightFrame,
+    AckedDgrams, DataToken, TokenQueue, MPConnState, MPInflightFrame,
     MPPath, MPStream, MPStreamRange, RangeSet,
 };
 pub use datagrams::MPDatagrams;
@@ -35,6 +35,7 @@ mod cffast;
 mod roundrobin;
 mod dgrampath;
 mod redundantdgram;
+mod duplicatedgram;
 mod connstate;
 pub(crate) mod datagrams;
 
@@ -137,6 +138,8 @@ pub enum FrameSchedulerAlgo {
     DgramPath(usize),
     /// Sends every datagram on every path.
     RedundantDgram,
+    /// Sends every datagram on every path, also the ones already acknowledged.
+    DuplicateDgram,
 }
 
 impl std::str::FromStr for FrameSchedulerAlgo {
@@ -176,6 +179,7 @@ impl std::str::FromStr for FrameSchedulerAlgo {
                 Ok(DgramPath(pid))
             },
             "redundantdgram" => Ok(RedundantDgram),
+            "duplicatedgram" => Ok(DuplicateDgram),
             _ => Err(crate::Error::MultipathScheduler),
         }
     }
@@ -198,6 +202,7 @@ impl std::fmt::Display for FrameSchedulerAlgo {
             ACKSamePath => write!(f, "ACKSamePath"),
             DgramPath(pid) => write!(f, "DgramPath-{pid}"),
             RedundantDgram => write!(f, "RedundantDgram"),
+            DuplicateDgram => write!(f, "DuplicateDgram"),
         }
     }
 }
@@ -305,6 +310,9 @@ impl From<FrameSchedulerAlgo> for SchedulerImpl {
             },
             FrameSchedulerAlgo::RedundantDgram => {
                 SchedulerImpl::Frame(Box::new(redundantdgram::RedundantDgram))
+            },
+            FrameSchedulerAlgo::DuplicateDgram => {
+                SchedulerImpl::Frame(Box::new(duplicatedgram::DuplicateDgram))
             },
         }
     }

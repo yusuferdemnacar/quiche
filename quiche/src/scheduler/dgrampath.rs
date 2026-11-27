@@ -3,6 +3,7 @@
 use super::datagrams::assign_control_frames;
 use super::datagrams::has_dgram_token;
 use super::datagrams::STANDING_LEVEL;
+use super::AckedDgrams;
 use super::DataToken;
 use super::FrameScheduler;
 use super::MPConnState;
@@ -31,6 +32,7 @@ impl FrameScheduler for DgramPath {
             let token = DataToken::Dgram {
                 id: None,
                 count: Some(u64::MAX),
+                acked: AckedDgrams::Skip,
             };
             state.push_back_token(self.pid, STANDING_LEVEL, token)?;
         }

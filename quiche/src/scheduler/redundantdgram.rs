@@ -1,9 +1,8 @@
 //! Sends every DATAGRAM on every path.
 
 use super::datagrams::assign_control_frames;
-use super::datagrams::has_dgram_token;
-use super::datagrams::STANDING_LEVEL;
-use super::DataToken;
+use super::datagrams::push_standing_dgram_tokens;
+use super::AckedDgrams;
 use super::FrameScheduler;
 use super::MPConnState;
 
@@ -14,26 +13,7 @@ pub struct RedundantDgram;
 impl FrameScheduler for RedundantDgram {
     fn schedule(&mut self, state: &mut MPConnState) -> crate::Result<()> {
         assign_control_frames(state, None);
-
-        let start = state
-            .datagrams
-            .front_id()
-            .unwrap_or_else(|| state.datagrams.next_id());
-        let pids: Vec<usize> = state
-            .paths
-            .iter()
-            .filter(|(_, path)| !has_dgram_token(path))
-            .map(|(pid, _)| *pid)
-            .collect();
-        for pid in pids {
-            let token = DataToken::Dgram {
-                id: Some(start),
-                count: Some(u64::MAX),
-            };
-            state.push_back_token(pid, STANDING_LEVEL, token)?;
-        }
-
-        Ok(())
+        push_standing_dgram_tokens(state, AckedDgrams::Skip)
     }
 }
 

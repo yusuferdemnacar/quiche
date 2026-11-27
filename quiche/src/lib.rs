@@ -3111,6 +3111,7 @@ impl Connection {
 
         // Process acked frames. Note that several packets from several paths
         // might have been acked by the received packet.
+        let mut dgram_acked = false;
         for (_, p) in self.paths.iter_mut() {
             for acked in p.recovery.acked[epoch].drain(..) {
                 match acked {
@@ -3233,13 +3234,25 @@ impl Connection {
 
                     frame::Frame::DatagramHeader { id, .. } => {
                         if let Some(id) = id {
-                            self.dgram_send_queue.pop_cache(id);
+                            self.dgram_send_queue.mark_acked(id);
+                            dgram_acked = true;
                         }
                     },
 
                     _ => (),
                 }
             }
+        }
+
+        // Drop the acknowledged copies that no token can still send.
+        if dgram_acked {
+            let lowest = scheduler::datagrams::lowest_send_bookmark(
+                self.paths
+                    .iter()
+                    .filter(|(_, p)| !p.is_closing() && !p.closed())
+                    .map(|(_, p)| &p.token_queue),
+            );
+            self.dgram_send_queue.drop_acked_below(lowest);
         }
 
         for dcid_seq in self.dcid_seq_to_abandon.drain(..) {
@@ -5591,10 +5604,10 @@ impl Connection {
             }
 
             match token {
-                DataToken::Dgram { id, count }
+                DataToken::Dgram { id, count, acked }
                     if send_data && (consider_standby_paths || !path.is_standby()) => {
                     if let Some(max_dgram_payload) = max_dgram_len {
-                        let next = scheduler::datagrams::next_datagram(&self.dgram_send_queue, id, count);
+                        let next = scheduler::datagrams::next_datagram(&self.dgram_send_queue, id, count, acked);
                         if let Some((dgram_id, len)) = next {
                             let hdr_off = b.off();
                             let hdr_len = 1 + 2;
@@ -5619,7 +5632,7 @@ impl Connection {
                                     in_flight = true;
                                     self.dgram_sent_count += 1;
                                     path.dgram_sent_count += 1;
-                                    if let Some(token) = scheduler::datagrams::after_send(id, count, dgram_id) {
+                                    if let Some(token) = scheduler::datagrams::after_send(id, count, acked, dgram_id) {
                                         path.token_queue.push_back(epoch, token);
                                     }
                                 } else {
@@ -5630,7 +5643,7 @@ impl Connection {
                                 // Will never fit, drop it
                                 debug!("Invalid dgram queued with len>max: {len} > {max_dgram_payload}");
                                 self.dgram_send_queue.get_id(dgram_id);
-                                if let Some(token) = scheduler::datagrams::after_send(id, count, dgram_id) {
+                                if let Some(token) = scheduler::datagrams::after_send(id, count, acked, dgram_id) {
                                     path.token_queue.push_back(epoch, token);
                                 }
                             } else {

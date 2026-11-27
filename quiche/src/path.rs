@@ -425,7 +425,7 @@ impl Path {
 
     /// Returns whether this path is closed.
     #[inline]
-    fn closed(&self) -> bool {
+    pub fn closed(&self) -> bool {
         matches!(self.state, PathState::Closed(_, _))
     }
 
