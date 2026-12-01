@@ -929,6 +929,11 @@ impl PathMap {
         self.path_abandon.front().copied()
     }
 
+    /// Returns every Path ID still waiting for a PATH_ABANDON frame, without taking it off.
+    pub fn path_abandons(&self) -> impl Iterator<Item = usize> + '_ {
+        self.path_abandon.iter().copied()
+    }
+
     /// Returns true if there are any paths that need to send PATH_ABANDON
     /// frames.
     pub fn has_path_abandon(&self) -> bool {
@@ -1211,6 +1216,13 @@ impl PathMap {
     /// should be advertised in the next PATH_STATUS frame.
     pub fn path_status(&self) -> Option<(usize, u64, u64)> {
         self.path_status_to_advertise.front().copied()
+    }
+
+    /// Returns every PATH_STATUS still waiting to be sent, without taking it off.
+    pub fn path_statuses_to_advertise(
+        &self,
+    ) -> impl Iterator<Item = (usize, u64, u64)> + '_ {
+        self.path_status_to_advertise.iter().copied()
     }
 
     /// Handles the sending of PATH_STATUSes.

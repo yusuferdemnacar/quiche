@@ -234,8 +234,16 @@ pub(crate) mod testing {
     use crate::scheduler::SchedulerImpl;
     use crate::testing::Pipe;
 
-    fn second_path() -> (SocketAddr, SocketAddr) {
+    /// Returns the local and peer address of the client's second path.
+    pub fn second_path() -> (SocketAddr, SocketAddr) {
         ("127.0.0.1:5678".parse().unwrap(), Pipe::server_addr())
+    }
+
+    /// Returns a `DgramPath` scheduler for path `pid`, which also takes every control frame.
+    pub fn dgram_path(pid: usize) -> [SchedulerImpl; 1] {
+        [SchedulerImpl::Frame(Box::new(
+            crate::scheduler::dgrampath::DgramPath::new(pid),
+        ))]
     }
 
     /// Returns a client and server with two active paths and DATAGRAMs on.
@@ -290,6 +298,16 @@ pub(crate) mod testing {
         let (local, peer) = second_path();
         pipe.client
             .set_path_status(local, peer, status, false)
+            .unwrap();
+    }
+
+    /// Sets the status of the client's second path and announces it to the server, as quicheperf's `--status` does.
+    pub fn announce_second_path_status(
+        pipe: &mut Pipe, status: crate::PathStatus,
+    ) {
+        let (local, peer) = second_path();
+        pipe.client
+            .set_path_status(local, peer, status, true)
             .unwrap();
     }
 

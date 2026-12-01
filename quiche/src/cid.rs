@@ -762,6 +762,11 @@ impl ConnectionIdentifiers {
         self.retire_dcid_seqs.front().copied()
     }
 
+    /// Returns every sequence number still waiting for a RETIRE_CONNECTION_ID frame, without taking it off.
+    pub fn retire_dcid_seqs(&self) -> impl Iterator<Item = u64> + '_ {
+        self.retire_dcid_seqs.iter().copied()
+    }
+
     /// Returns true if there are new source Connection IDs to advertise.
     #[inline]
     pub fn has_new_scids(&self) -> bool {

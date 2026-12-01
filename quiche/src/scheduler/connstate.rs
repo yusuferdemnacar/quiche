@@ -1398,7 +1398,8 @@ fn get_common_control_frames(
             }
 
             //RETIRE_CONNECTION
-            while let Some(seq_num) = conn.ids.next_retire_dcid_seq() {
+            // A lost frame queues its sequence number again, so the list can hold repeats.
+            for seq_num in conn.ids.retire_dcid_seqs().unique() {
                 if seq_num == dcid_seq {
                     continue;
                 }
@@ -1407,10 +1408,11 @@ fn get_common_control_frames(
             }
 
             //PATH_ABANDON
-            while let Some(pid) = conn.paths.path_abandon() {
+            // For PATH_ABANDON and PATH_STATUS the builder takes off the front entry for each frame it writes, so both loops stop at the first entry they cannot build.
+            for pid in conn.paths.path_abandons() {
                 let abandoned_path = match conn.paths.get(pid).ok() {
                     Some(v) => v,
-                    None => continue,
+                    None => break,
                 };
                 let dcid_seq_num = match abandoned_path
                     .active_scid_seq
@@ -1418,12 +1420,12 @@ fn get_common_control_frames(
                     .ok()
                 {
                     Some(v) => v,
-                    None => continue,
+                    None => break,
                 };
                 let (error_code, reason) =
                     match abandoned_path.closing_error_code_and_reason().ok() {
                         Some(v) => v,
-                        None => continue,
+                        None => break,
                     };
 
                 let frame = frame::Frame::PathAbandon {
@@ -1436,16 +1438,17 @@ fn get_common_control_frames(
             }
 
             //PATH_STATUS
-            while let Some((path_id, seq_num, status)) = conn.paths.path_status()
+            for (path_id, seq_num, status) in
+                conn.paths.path_statuses_to_advertise()
             {
                 let status_path = match conn.paths.get(path_id).ok() {
                     Some(v) => v,
-                    None => continue,
+                    None => break,
                 };
 
                 let dcid_seq_num = match status_path.active_scid_seq {
                     Some(v) => v,
-                    None => continue,
+                    None => break,
                 };
 
                 let frame = frame::Frame::PathStatus {
@@ -1965,5 +1968,53 @@ mod tests {
         let (_, t) = tree.pop_front().unwrap();
         assert_eq!(t, stream_token(1));
         assert_eq!(tree.pop_front(), None);
+    }
+
+    #[test]
+    fn an_announced_path_status_reaches_the_peer() {
+        use crate::scheduler::datagrams::testing::*;
+        let mut pipe = two_path_pipe();
+        announce_second_path_status(&mut pipe, crate::PathStatus::Standby);
+
+        send_round(&mut pipe, &mut dgram_path(0));
+
+        let (local, peer) = second_path();
+        let events: Vec<_> =
+            std::iter::from_fn(|| pipe.server.path_event_next()).collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            crate::PathEvent::PeerPathStatus(addrs, crate::PathStatus::Standby)
+                if *addrs == (peer, local)
+        )));
+    }
+
+    #[test]
+    fn an_abandoned_path_is_announced_to_the_peer() {
+        use crate::scheduler::datagrams::testing::*;
+        let mut pipe = two_path_pipe();
+        abandon_second_path(&mut pipe);
+
+        send_round(&mut pipe, &mut dgram_path(0));
+
+        let (local, peer) = second_path();
+        let paths = &pipe.server.paths;
+        let pid = paths.path_id_from_addrs(&(peer, local)).unwrap();
+        assert!(paths.get(pid).unwrap().is_closing());
+    }
+
+    #[test]
+    fn a_retired_connection_id_reaches_the_peer() {
+        use crate::scheduler::datagrams::testing::*;
+        let mut pipe = two_path_pipe();
+        let mut scid = [0; 16];
+        crate::rand::rand_bytes(&mut scid);
+        let scid = crate::ConnectionId::from_ref(&scid);
+        let seq = pipe.server.new_source_cid(&scid, 2, false).unwrap();
+        pipe.advance().unwrap();
+        pipe.client.retire_destination_cid(seq).unwrap();
+
+        send_round(&mut pipe, &mut dgram_path(0));
+
+        assert_eq!(pipe.server.retired_scid_next(), Some(scid.into_owned()));
     }
 }

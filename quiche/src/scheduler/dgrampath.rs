@@ -43,13 +43,7 @@ impl FrameScheduler for DgramPath {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::scheduler::datagrams::testing::*;
-    use crate::scheduler::SchedulerImpl;
-
-    fn dgram_path(pid: usize) -> [SchedulerImpl; 1] {
-        [SchedulerImpl::Frame(Box::new(DgramPath::new(pid)))]
-    }
 
     #[test]
     fn every_datagram_leaves_on_the_selected_path() {
